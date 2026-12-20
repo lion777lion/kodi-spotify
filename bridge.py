@@ -97,7 +97,7 @@ class Stream(BaseHTTPRequestHandler):
                 if select.select([sock],[],[],0)[0] and not sock.recv(1,socket.MSG_PEEK):
                     return
                 last,data=packet
-                if not data or s.paused or last<=s.floor:
+                if not data or s.paused:
                     continue
                 if not s.signal and any(abs(x)>32 for x in memoryview(data).cast('h')):
                     s.signal=True
@@ -134,7 +134,6 @@ class Bridge(ThreadingHTTPServer):
         self.handoff=None
         self.cursor=None
         self.paused=False
-        self.floor=0
         self.format=container()
         self.header=caf() if self.format=='caf' else wav()
         self.paths=['/'+secrets.token_urlsafe(24)+'.'+self.format for _ in range(count)]
@@ -230,25 +229,11 @@ class Bridge(ThreadingHTTPServer):
             self.ready=None
             self.cursor=cursor
             self.boundary=None
-            self.signal=False
-            self.paused=cursor is None
-            self.floor=cursor if cursor is not None else self.sequence
+            self.signal=self.paused=False
             self.cv.notify_all()
         for sock in old:
             interrupt(sock)
         event('bridge.active',index=self.paths.index(path) if path else -1)
-
-    def hold(self):
-        with self.cv:
-            self.paused=True
-            self.floor=self.sequence
-            self.cv.notify_all()
-
-    def release(self,marker):
-        with self.cv:
-            self.floor=max(self.floor,marker)
-            self.paused=False
-            self.cv.notify_all()
 
     def record(self):
         try:
@@ -270,15 +255,12 @@ class Bridge(ThreadingHTTPServer):
 
     def next_block(self,path,sock,last):
         with self.cv:
-            self.cv.wait_for(lambda:self.done.is_set() or self.ended==path or (not self.paused and self.sequence>max(last,self.floor))
+            self.cv.wait_for(lambda:self.done.is_set() or self.ended==path or self.sequence>last
                              or sock not in self.readers.get(path,()) or self.active!=path,.2)
             if self.done.is_set() or sock not in self.readers.get(path,()) or self.active!=path:
                 return None
             if self.ended==path:
                 return None
-            if self.paused:
-                return last,None
-            last=max(last,self.floor)
             if self.sequence<=last:
                 return last,None
             if self.boundary is not None and last>=self.boundary:

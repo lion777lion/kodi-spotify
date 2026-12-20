@@ -113,10 +113,10 @@ def directory():
 def control():
     if action=='format':
         choice=dialog.select('Audio stream format for the next session',
-                             ['CAF (default)', 'WAV (compatibility)'],
-                             preselect=int(container()=='wav'))
+                             ['WAV (default)', 'CAF (experimental)'],
+                             preselect=int(container()=='caf'))
         if choice in (0,1):
-            save('container',(b'caf',b'wav')[choice])
+            save('format030',(b'wav',b'caf')[choice])
             xbmc.executebuiltin('Container.Refresh')
         return
     if action=='logpath':
@@ -212,7 +212,7 @@ def resolve():
             rows[index]=[rows[index][0],t['name'],names(t),details(t)]
         except (Problem,KeyError,ValueError):
             pass
-    if time.time()-float(window.getProperty(PROP+'.alive') or 0)>6:
+    if time.time()-float(window.getProperty(PROP+'.alive') or 0)>11:
         raise Problem('The playback service is offline. Restart Kodi.')
     from shared import session_url, audio_item
     path=session_url(window,rows,index)

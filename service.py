@@ -13,10 +13,12 @@ def notify(text):
 
 class Observer(xbmc.Monitor):
     stopped_at=0.0
+    av_started=0.0
+    busy=False
     def onNotification(self,sender,method,data):
         if method in ('Player.OnPlay','Player.OnAVStart','Player.OnAVChange','Player.OnPause',
                       'Player.OnResume','Player.OnStop','Player.OnSpeedChanged',
-                      'Playlist.OnClear','Playlist.OnAdd','Playlist.OnRemove') and win.getProperty(PROP+'.busy'):
+                      'Playlist.OnClear','Playlist.OnAdd','Playlist.OnRemove') and self.busy:
             if method=='Player.OnStop':
                 try:
                     ended=json.loads(data).get('end',False)
@@ -27,6 +29,8 @@ class Observer(xbmc.Monitor):
                 event('kodi.stop',ended=bool(ended))
             elif method in ('Player.OnPlay','Player.OnAVStart'):
                 self.stopped_at=0.0
+                if method=='Player.OnAVStart':
+                    self.av_started=time.monotonic()
             if method=='Playlist.OnAdd':
                 return
             event('kodi.notification',method=method)
@@ -48,6 +52,8 @@ if sys.platform=='win32':
             win.clearProperty(PROP)
             if not request.startswith('['):
                 continue
+            mon.busy=True
+            mon.av_started=0.0
             win.setProperty(PROP+'.busy','1')
             reply=''
             try:
@@ -63,6 +69,7 @@ if sys.platform=='win32':
             finally:
                 if reply:
                     win.clearProperty(reply+'.sent')
+                mon.busy=False
                 win.clearProperty(PROP+'.busy')
                 event('service.idle')
     finally:

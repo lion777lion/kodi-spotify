@@ -71,9 +71,14 @@ class Session:
 
     def run(self):
         try:
-            until=time.monotonic()+12
+            until=time.monotonic()+7
             while not self.done.wait(.05):
-                if time.monotonic()>until or self.proc.poll() is not None:
+                code=self.proc.poll()
+                if code is not None:
+                    event('soloist.early_exit',code=code)
+                    self.inbox.put((dict(type='offline',code=code),0))
+                    return
+                if time.monotonic()>until:
                     raise TimeoutError()
                 try:
                     pid=read('data/soloist.pid').strip()

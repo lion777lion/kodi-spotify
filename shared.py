@@ -5,6 +5,7 @@ import os
 import re
 import ctypes as c
 import subprocess
+import threading
 import xbmcaddon
 import xbmcvfs
 
@@ -45,19 +46,45 @@ def protect(data, decrypt=False):
     finally:
         c.windll.kernel32.LocalFree(c.c_void_p(dst.data))
 
+def diagnostics(pipe):
+    # Only emit fixed categories. Never persist raw output, paths or credentials.
+    reasons=((b'expired','expired'), (b'already running','already_running'),
+             (b'already in use','in_use'), (b'lock','lock'), (b'access denied','permission'),
+             (b'permission','permission'), (b'api key','key'), (b'auth','auth'),
+             (b'wasapi','wasapi'), (b'cache','cache'), (b'network','network'),
+             (b'connect','connection'), (b'panic','panic'), (b'error','error'))
+    seen=set()
+    try:
+        with pipe:
+            while True:
+                line=pipe.readline(4096)
+                if not line:
+                    break
+                lower=line.lower()
+                reason=next((v for pattern,v in reasons if pattern in lower),'other')
+                if reason not in seen:
+                    event('soloist.stderr',category=reason)
+                    seen.add(reason)
+    except OSError as exc:
+        failed('soloist.diagnostic_error',exc)
+
 def launch(daemon=False):
     exe = read('exe').decode()
     key = protect(read('key.bin'), True).decode()
     args = [exe, '-n', 'Lion Kodi', '-k', key, '-D', os.path.join(ROOT,'data'),
             '-C', os.path.join(ROOT,'cache'), '-z', '512']
-    args += ['--ws','127.0.0.1:0'] if daemon else ['--pair']
+    args += ['--ws','127.0.0.1:0','--initial-volume','100'] if daemon else ['--pair']
     event('soloist.launch',mode='session' if daemon else 'pair',cache_mb=512)
     proc=subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                            stderr=subprocess.DEVNULL, creationflags=0x08000000)
+                            stderr=subprocess.PIPE, creationflags=0x08000000)
+    proc.drain=threading.Thread(target=diagnostics,args=(proc.stderr,),daemon=True)
+    proc.drain.start()
     event('soloist.started',pid=proc.pid)
     return proc
 
 def stop(proc):
+    if proc and proc.poll() is not None:
+        event('soloist.exit',pid=proc.pid,code=proc.returncode)
     if proc and proc.poll() is None:
         try:
             event('soloist.terminate',pid=getattr(proc,'pid',None))
@@ -74,12 +101,15 @@ def stop(proc):
         finally:
             event('soloist.stopped',code=proc.poll())
 
+    if proc and hasattr(proc,'drain'):
+        proc.drain.join(.2)
+
 def error(code):
     return ('This Soloist build has expired. Update Soloist.' if code == 10 else
             'Soloist exit code %s. Check the key, pairing and track availability.' % code)
 
 def container():
-    return 'wav' if read('container')==b'wav' else 'caf'
+    return 'caf' if read('format030')==b'caf' else 'wav'
 
 def mime(path):
     return 'audio/x-caf' if path.endswith('.caf') else 'audio/wav'
