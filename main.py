@@ -28,7 +28,7 @@ icons = dict(liked='DefaultMusicSongs.png',playlists='DefaultMusicPlaylists.png'
 home = [('liked','Liked Songs'),('playlists','Playlists'),('artists','Artists'),
         ('albums','Albums'),('recent','Recently Played'),
         ('search','Search'),('settings','Settings')]
-controls = [('import_config','Import configuration'),('web','Sign in to Spotify Web API'),('setup','Configure Soloist'),
+controls = [('import_config','Import configuration'),('web','Sign in to Spotify Web API'),('web_manual','Change Spotify Client ID'),('setup','Configure Soloist'),
             ('pair','Pair with Spotify Connect'),('update','Update Soloist'),
             ('play','Play a track by link or URI'),('stop','Stop playback'),('options','Playback settings'),('logpath','Show log location')]
 
@@ -152,16 +152,20 @@ def directory():
         dialog.ok(title,'No available items.')
 
 def sign_in(client):
-    progress=gui.DialogProgress()
-    progress.create(title,'Copy spotify-request.json from Downloads to the PC beside Spotify-Authorize.ps1. Run it there. Copy spotify-response.json back to Downloads. Keep this window open.')
     mon=xbmc.Monitor()
+    progress=None
+    def ready(path):
+        nonlocal progress
+        progress=gui.DialogProgress()
+        progress.create(title,'Verified: %s[CR]Copy to PC and run Spotify-Authorize.ps1.[CR]Copy spotify-response.json back to Downloads.' % path)
     def cancel(percent):
         progress.update(percent)
         return progress.iscanceled() or mon.abortRequested()
     try:
-        ok=login(client,cancel)
+        ok=login(client,cancel,ready)
     finally:
-        progress.close()
+        if progress is not None:
+            progress.close()
     if ok:
         dialog.ok(title,'Signed in to Spotify Web API.')
     return ok
@@ -215,7 +219,7 @@ def import_config():
         return
     setup_soloist(key)
     save('client_id',client.encode('ascii'))
-    dialog.ok(title,'Configuration imported. Remove spotify-config.json from Downloads. Continue to sign in to Spotify Web API.')
+    dialog.notification(title,'Imported. Remove spotify-config.json from Downloads.',time=4500)
     if sign_in(client):
         pair_soloist()
 
@@ -232,10 +236,12 @@ def control():
     if action=='stop':
         call('stop')
         return
-    if action=='web':
-        client=read('client_id').decode('ascii') or session().get('client','')
-        client=dialog.input('Spotify Web API • Client ID',client).strip()
-        if client and sign_in(client):
+    if action in ('web','web_manual'):
+        saved=read('client_id').decode('ascii',errors='replace')
+        client=saved or session().get('client','')
+        if action=='web_manual' or not (len(client)==32 and client.isascii() and client.isalnum()):
+            client=dialog.input('Spotify Web API • Client ID',client).strip()
+        if client and sign_in(client) and client!=saved:
             save('client_id',client.encode('ascii'))
         return
     if cache('busy',False):

@@ -1,4 +1,6 @@
 from lionlog import event, failed, elapsed
+import os
+import tempfile
 import base64
 import hashlib
 import json
@@ -20,7 +22,34 @@ LOGIN = 'Open Settings and select Sign in to Spotify Web API.'
 class Problem(Exception):
     pass
 
-def login(client, cancel):
+def publish_request(path, obj):
+    payload = json.dumps(obj).encode('utf-8')
+    stage = 'prepare folder'
+    event('oauth.request.start',path=str(path))
+    try:
+        path.parent.mkdir(exist_ok=True)
+        stage = 'write'
+        with tempfile.NamedTemporaryFile(dir=path.parent, prefix='.lionstream-', delete=False) as out:
+            out.write(payload)
+            out.flush()
+            os.fchmod(out.fileno(),0o644)
+            os.fsync(out.fileno())
+        stage = 'publish'
+        os.replace(out.name,path)
+        stage = 'verify'
+        size = path.stat().st_size
+        if not path.is_file() or size != len(payload) or path.read_bytes() != payload:
+            event('oauth.request.failed',stage='verify',path=str(path),size=size,verified=False)
+            raise Problem('Request file verification failed.[CR]'+str(path))
+    except OSError as exc:
+        event('oauth.request.failed',stage=stage.replace(' ','_'),path=str(path),
+              errno=exc.errno,verified=False)
+        raise Problem('Cannot %s: %s[CR]%s (errno %s)' %
+                      (stage,path,exc.strerror or type(exc).__name__,exc.errno)) from None
+    event('oauth.request.ready',path=str(path),size=size,verified=True)
+
+
+def login(client, cancel, ready=None):
     if not re.fullmatch('[a-zA-Z0-9]{32}',client):
         raise Problem('Enter the 32-character Client ID of your Spotify app.')
     verifier = secrets.token_urlsafe(64)
@@ -28,13 +57,15 @@ def login(client, cancel):
     state = secrets.token_urlsafe(32)
     request_file = DOWNLOADS / 'spotify-request.json'
     response = DOWNLOADS / 'spotify-response.json'
-    DOWNLOADS.mkdir(exist_ok=True)
     obj = dict(client_id=client, state=state, code_challenge=challenge)
-    request_file.write_text(json.dumps(obj),encoding='utf-8')
+    publish_request(request_file,obj)
+    if ready:
+        ready(request_file)
     start = time.monotonic()
     import xbmc
     while time.monotonic()-start < 900:
         if cancel(int((time.monotonic()-start)/9)):
+            event('oauth.wait.cancelled')
             return False
         xbmc.sleep(500)
         try:
