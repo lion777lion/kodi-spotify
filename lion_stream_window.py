@@ -75,7 +75,7 @@ class LionStreamWindow(xbmcgui.WindowXML):
             self.rebound = True
             self.rows = None
         old = self.getCurrentListPosition() if self.rows else -1
-        wanted = self.rows[old][0] if self.rows and 0 <= old < len(self.rows) else current
+        wanted = self.rows[old][0] if self.rows and 0 <= old < len(self.rows) else (state.get("selected") or current)
         items = []
         index = 0
         append = bool(self.rows and rows[:len(self.rows)] == self.rows)
@@ -127,10 +127,14 @@ class LionStreamWindow(xbmcgui.WindowXML):
         if action.getId() in (10, 92, 110) and not self.leaving:
             self.leaving = True
             try:
-                self.bridge.dispatch("stop")
-                self.stop_sent = True
+                if self.rows:
+                    pos = self.getCurrentListPosition()
+                    if 0 <= pos < len(self.rows):
+                        self.bridge.selected = self.rows[pos][0]
             finally:
                 self.close()
+        elif action.getId() == 13 and not self.leaving:
+            self.bridge.dispatch("stop")
 
 
 def open_player(bridge, addon_path):
@@ -140,17 +144,11 @@ def open_player(bridge, addon_path):
     window = LionStreamWindow(XML, addon_path)
     window.bridge = bridge
     window.unsubscribe = None
-    window.stop_sent = False
     window.leaving = False
     window.rows = None
     try:
         window.doModal()
     finally:
         window.leaving = True
-        try:
-            if not window.stop_sent:
-                bridge.dispatch("stop")
-        finally:
-            if window.unsubscribe is not None:
-                window.unsubscribe()
-
+        if window.unsubscribe is not None:
+            window.unsubscribe()

@@ -9,7 +9,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from shared import read, save
 from lionlog import event, failed
 
-ENDPOINT = 'control044.json'
+ENDPOINT = 'control045.json'
 LOCAL = '127.0.0.1'
 
 
@@ -37,12 +37,15 @@ def call(action, **data):
 
 
 class Room:
-    """One UI lease. No playback until a window has subscribed."""
+    """Stable source and playback state. Each window gets a fresh ticket."""
     def __init__(self,index,rows,source=None):
         self.source=source
         self.rows=rows
         self.index=index
         self.ticket=secrets.token_hex(12)
+        self.window=self.ticket
+        self.attached=False
+        self.selected=None
         self.commands=queue.Queue()
         self.seen=time.monotonic()
         self.claimed=False
@@ -54,6 +57,7 @@ class Control:
     def __init__(self):
         self.lock=threading.Lock()
         self.room=None
+        self.pending=None
         self.albums={}
         self.sources={}
         self.closed=False
@@ -69,42 +73,68 @@ class Control:
                 return None
             r=self.room
             if action=='busy':
-                return bool(r)
+                return bool(r or self.pending)
+            if action=='return_player':
+                if (not r or r.closed or r.window or self.pending or
+                        not r.snapshot or r.snapshot['status']=='idle'):
+                    return None
+                r.window=secrets.token_hex(12)
+                r.seen=time.monotonic()
+                return r.window
             if action=='open':
                 source=self.sources.get(data.get('slot'))
                 rows=source.rows if source else data.get('rows',[])
                 index=data['index']
-                if r or not 0<=index<len(rows) or (source and rows[index][0]!=data['key']):
+                if self.pending or (r and r.window) or not 0<=index<len(rows) or (source and rows[index][0]!=data['key']):
                     return None
-                self.room=Room(index,rows,source)
-                return self.room.ticket
+                self.pending=Room(index,rows,source)
+                return self.pending.window
             if action=='stop':
+                self.pending=None
                 if r:
                     r.closed=True
                 return True
-            if action in ('prepare','attach','poll','command','leave'):
-                if not r or r.ticket!=data.get('ticket') or r.closed:
+            if action in ('prepare','attach','poll','command','leave','slice'):
+                token=data.get('ticket')
+                if self.pending and self.pending.window==token:
+                    r=self.pending
+                if not token or not r or r.window!=token or r.closed:
                     return None
                 if action=='attach':
-                    if r.claimed:return None
-                    r.claimed=True
+                    if r.attached or not r.snapshot:return None
+                    if r is self.pending:
+                        # Commit a new source only after its window has opened.
+                        self.room=r
+                        self.pending=None
+                    r.attached=r.claimed=True
                     r.seen=time.monotonic()
                     return True
                 if action=='leave':
-                    r.closed=True
+                    if r is self.pending:
+                        self.pending=None
+                    else:
+                        r.selected=data.get('selected') or r.selected
+                        r.window=None
+                        r.attached=False
                     return True
                 if action=='prepare':
-                    if r.claimed:return None
-                    from direct import Player
-                    preview=Player(r,None).snapshot()
-                    preview.update(status='buffering',revision=0)
-                    r.snapshot=preview
-                elif not r.claimed:return None
+                    if r.attached:return None
+                    if not r.claimed:
+                        from direct import Player
+                        preview=Player(r,None).snapshot()
+                        preview.update(status='buffering',revision=0)
+                        r.snapshot=preview
+                elif not r.attached and action!='slice':return None
+                if action=='slice':
+                    r.seen=time.monotonic()
+                    if not r.snapshot or r.snapshot['revision']!=data['revision']:return None
+                    start=data['start']
+                    return r.snapshot['queue'][start:start+500]
                 r.seen=time.monotonic()
                 if action in ('poll','prepare'):
                     snap=r.snapshot
                     if not snap:return {}
-                    result=dict(snap)
+                    result=dict(snap,selected=r.selected)
                     rows=result.pop('queue')
                     if data.get('revision')!=snap['revision']:
                         result['queue']=rows[:500]
@@ -115,18 +145,13 @@ class Control:
                     raise ValueError()
                 r.commands.put((cmd,data.get('key')))
                 return True
-            if action=='slice':
-                if not r or r.ticket!=data['ticket'] or r.closed:return None
-                r.seen=time.monotonic()
-                if r.snapshot['revision']!=data['revision']:return None
-                start=data['start']
-                return r.snapshot['queue'][start:start+500]
             if action=='register':
                 from sources import Source
                 src=Source(data['kind'],data['params'],data['entries'],data['nxt'])
                 self.sources[src.slot]=src
                 while len(self.sources)>12:
-                    self.sources.pop(next(iter(self.sources)))
+                    victim=next(k for k,v in self.sources.items() if not r or v is not r.source)
+                    self.sources.pop(victim)
                 return src.slot
             if action=='refresh':
                 for src in reversed(self.sources.values()):

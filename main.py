@@ -16,7 +16,7 @@ from metadata import apply,details,names
 handle = int(sys.argv[1])
 base = 'plugin://plugin.audio.lionstream/'
 args = dict(parse_qsl(sys.argv[2].lstrip('?')))
-action = args.pop('view','home')
+action = 'return_player' if args.pop('action',None)=='return_player' else args.pop('view','home')
 dialog = gui.Dialog()
 title = 'Lion Stream'
 icons = dict(liked='DefaultMusicSongs.png',playlists='DefaultMusicPlaylists.png',
@@ -225,7 +225,10 @@ def check_setup():
         raise Problem('Open Settings and configure Soloist first.')
 
 def resolve():
-    check_setup()
+    if action=='return_player':
+        rows=None
+    else:
+        check_setup()
     if action=='play':
         value=dialog.input('Spotify link or track URI',read('track').decode())
         if not value:
@@ -235,7 +238,7 @@ def resolve():
             raise Problem('Enter an open.spotify.com/track/ link or Spotify track URI.')
         save('track',('spotify:track:'+tid).encode())
         index,rows=0,[[tid,'Lion Stream','Spotify']]
-    else:
+    elif action!='return_player':
         index=int(args['index'])
         rows=None
     if rows and len(rows[index])==3 and session():
@@ -249,11 +252,14 @@ def resolve():
     import xbmcvfs
     if xbmc.getSkinDir()!='skin.lion.material' or not xbmcvfs.exists('special://skin/xml/LionStream.xml'):
         raise Problem('Install and activate Lion Material with the Lion Stream window.')
-    if xbmc.Player().isPlaying():
+    if action!='return_player' and xbmc.Player().isPlaying():
         raise Problem('Stop Kodi playback before starting Lion Stream.')
     path=xbmcvfs.translatePath(xbmcaddon.Addon('plugin.audio.lionstream').getAddonInfo('path'))
     script=os.path.join(path,'player_ui.py')
-    if rows:
+    if action=='return_player':
+        ticket=call('return_player')
+        if not ticket:return
+    elif rows:
         ticket=call('open',rows=rows,index=index)
     else:
         ticket=call('open',slot=args['slot'],key=args['key'],index=index)
@@ -263,11 +269,11 @@ def resolve():
         raise Problem('The player is already open or closing.')
     xbmc.executebuiltin('RunScript("%s",%s)'%(script.replace('\\','/'),ticket),False)
 
-opening=action in ('play','start')
+opening=action in ('play','start','return_player')
 listing=action!='new_search' and action not in dict(controls) and not opening
 success=False
 started=time.monotonic()
-views={'home','liked','playlists','artists','albums','recent','search','new_search','results','artist','album','playlist','start','settings'}|set(dict(controls))
+views={'home','liked','playlists','artists','albums','recent','search','new_search','results','artist','album','playlist','start','settings','return_player'}|set(dict(controls))
 event('ui.open',action=action if action in views else 'unknown',offset=int(args['offset']) if args.get('offset','').isdigit() and len(args['offset'])<10 else 0)
 try:
     if action=='new_search':

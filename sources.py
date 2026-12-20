@@ -42,24 +42,25 @@ class Loader:
         self.check_at=now+.25
         c=self.control
         room=c.room
-        if room:
-            src=room.source
-            if room.closed or not room.claimed or not src:return
-        else:
-            if not c.sources:return
+        playing=room.source if room and not room.closed else None
+        visible=None
+        if c.sources and not (room and room.attached):
             slot=xbmc.getInfoLabel('Container.Property(LionStream.Source)')
-            src=c.sources.get(slot)
-            if not src or src.refresh_until>now:return
-            pos=xbmc.getInfoLabel('Container.CurrentItem')
-            near_end=not src.shown or (pos.isdigit() and int(pos)>=src.shown-min(12,src.shown//3))
-            if len(src.entries)>src.shown and (near_end or not src.nxt):
-                if xbmc.getInfoLabel('Container.Property(LionStream.Source)')==slot:
-                    src.refresh_until=now+5
-                    xbmc.executebuiltin('Container.Refresh')
-                return
-            # Keep one batch ahead without draining all search results on entry.
-            if len(src.entries)>src.shown:return
-        if not src.nxt or (self.thread and self.thread.is_alive()):return
+            visible=c.sources.get(slot)
+            if visible and visible.refresh_until<=now:
+                pos=xbmc.getInfoLabel('Container.CurrentItem')
+                near=not visible.shown or (pos.isdigit() and int(pos)>=visible.shown-min(12,visible.shown//3))
+                if len(visible.entries)>visible.shown and (near or not visible.nxt):
+                    if xbmc.getInfoLabel('Container.Property(LionStream.Source)')==slot:
+                        visible.refresh_until=now+5
+                        xbmc.executebuiltin('Container.Refresh')
+        if self.thread and self.thread.is_alive():return
+        # A visible directory can prefetch one page while playback keeps loading.
+        src=playing
+        if (visible and visible.nxt and len(visible.entries)<=visible.shown
+                and visible.refresh_until<=now):
+            src=visible
+        if not src or not src.nxt:return
         self.thread=threading.Thread(target=self.load,args=(src,),daemon=True)
         self.thread.start()
 

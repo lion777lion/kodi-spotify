@@ -16,6 +16,7 @@ from lionlog import event,failed
 class Bridge:
     def __init__(self,ticket):
         self.ticket=ticket
+        self.selected=None
         self.state={'queue':()}
         self.commands=queue.Queue()
         self.lock=threading.RLock()
@@ -65,7 +66,7 @@ class Bridge:
         try:
             if not call('attach',ticket=self.ticket):
                 raise Unavailable('Player session expired.')
-            while not self.done.is_set():
+            while not self.done.is_set() or not self.commands.empty():
                 try:
                     cmd,key=self.commands.get(timeout=.15)
                 except queue.Empty:
@@ -73,11 +74,12 @@ class Bridge:
                 else:
                     if not call('command',ticket=self.ticket,cmd=cmd,key=key):
                         raise Unavailable('The playback session ended.')
+                if self.done.is_set():continue
                 snap=self.receive('poll')
                 if not snap:continue
                 rows=snap['queue']
                 with self.lock:
-                    if not self.callback:return
+                    if not self.callback:continue
                     snap['queue']=self.state['queue'] if rows==self.state['queue'] else rows
                     if snap!=self.state:
                         self.state=snap
@@ -94,19 +96,19 @@ def run(ticket):
     bridge=Bridge(ticket)
     try:
         path=xbmcaddon.Addon('plugin.audio.lionstream').getAddonInfo('path')
-        initial=bridge.receive('prepare')
+        # A background page can land between the first and last queue slice.
+        for _ in range(3):
+            initial=bridge.receive('prepare')
+            if initial:break
         if not initial:raise Unavailable('No tracks in the source list.')
         bridge.state=initial
         open_player(bridge,path)
     finally:
         bridge.done.set()
-        # The service owns shutdown. Leave supersedes any queued actions,
-        # including a Stop immediately followed by Back.
-        try:
-            call('leave',ticket=ticket)
-        finally:
-            if bridge.worker.is_alive():
-                bridge.worker.join(1.7)
+        # Deliver clicks queued immediately before Back, including Stop.
+        if bridge.worker.is_alive():
+            bridge.worker.join(1.7)
+        call('leave',ticket=ticket,selected=bridge.selected)
     if bridge.error:
         xbmcgui.Dialog().notification('Lion Stream',bridge.error,time=4000)
 
