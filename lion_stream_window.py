@@ -21,6 +21,9 @@ class LionStreamWindow(xbmcgui.WindowXML):
         self.check_list = True
         self.rebound = False
         self.props = {}
+        self.followed = None
+        self.page_size = None
+        self.browsing = False
         state = self.bridge.snapshot()
         active = self.getCurrentContainerId()
         event("window.view", stage="before", container=active, target=50)
@@ -30,6 +33,56 @@ class LionStreamWindow(xbmcgui.WindowXML):
         if self.unsubscribe is None:
             self.unsubscribe = self.bridge.subscribe(self.render)
         self.setFocusId(602)
+
+    def onFocus(self, controlId):
+        self.browsing = controlId == 50
+        if self.browsing:
+            self.followed = None
+        if controlId in ACTIONS and not self.leaving and self.rows:
+            self.follow(self.props.get("Current"))
+
+    def follow(self, key):
+        """Scroll container 50 without changing the focused control."""
+        if not key or self.browsing or self.followed == key or not self.rows:
+            return
+        target = self.indices.get(key)
+        count = len(self.rows)
+        if target is None or self.getListSize() != count or self.getCurrentContainerId() != 50:
+            return
+        if self.getCurrentListPosition() != target:
+            self.setCurrentListPosition(target)
+        pages = xbmc.getInfoLabel("Container(50).NumPages")
+        if not pages.isdigit() or int(pages) < 1:
+            return
+        pages = int(pages)
+        if pages > 1:
+            # NumPages = ceil(count / page size). Large lists usually give
+            # one exact answer. For short lists read the last row's cursor.
+            low, high = (count + pages - 1) // pages, (count - 1) // (pages - 1)
+            if low == high:
+                self.page_size = low
+            elif not self.page_size or not low <= self.page_size <= high:
+                self.setCurrentListPosition(count - 1)
+                last = xbmc.getInfoLabel("Container(50).Position")
+                self.setCurrentListPosition(target)
+                if last.isdigit() and low <= int(last) + 1 <= high:
+                    self.page_size = int(last) + 1
+                else:
+                    # A fixed list already anchors the selected row itself.
+                    self.followed = key
+                    return
+            size = self.page_size
+            row = xbmc.getInfoLabel("Container(50).Position")
+            if not row.isdigit():
+                return
+            # A normal Kodi list scrolls only when selection leaves its page.
+            # Move the required edge into view, then select the playing row.
+            top = max(0, min(target - size // 2, count - size))
+            offset = target - int(row)
+            if top != offset:
+                self.setCurrentListPosition(top if top < offset else top + size - 1)
+                self.setCurrentListPosition(target)
+        self.followed = key
 
     def render(self, state):
         """One serialized stream of coherent snapshots, including the queue."""
@@ -67,6 +120,7 @@ class LionStreamWindow(xbmcgui.WindowXML):
                 return
             event("window.view", stage="before_bind", container=active, target=50)
         if rows is self.rows or rows == self.rows:
+            self.follow(props["Current"])
             if not self.check_list or not state.get("revision"):
                 return
             self.check_list = False
@@ -75,7 +129,7 @@ class LionStreamWindow(xbmcgui.WindowXML):
             self.rebound = True
             self.rows = None
         old = self.getCurrentListPosition() if self.rows else -1
-        wanted = self.rows[old][0] if self.rows and 0 <= old < len(self.rows) else (state.get("selected") or current)
+        wanted = self.rows[old][0] if self.rows and 0 <= old < len(self.rows) else current
         items = []
         index = 0
         append = bool(self.rows and rows[:len(self.rows)] == self.rows)
@@ -90,6 +144,7 @@ class LionStreamWindow(xbmcgui.WindowXML):
             self.clearList()
         self.addItems(items)
         self.rows = rows
+        self.indices = {row[0]: i for i, row in enumerate(rows)}
         self.check_list = True
         if not self.verify("append" if append else "bind",len(rows),len(items)):
             if self.getListSize()!=len(rows) and len(rows)<=100:
@@ -103,6 +158,8 @@ class LionStreamWindow(xbmcgui.WindowXML):
             self.setCurrentListPosition(index)
         elif old>=0 and self.getCurrentListPosition()!=old:
             self.setCurrentListPosition(old)
+        self.followed = None
+        self.follow(props["Current"])
 
     def verify(self,stage,expected,created):
         size=self.getListSize()
@@ -126,13 +183,7 @@ class LionStreamWindow(xbmcgui.WindowXML):
     def onAction(self, action):
         if action.getId() in (10, 92, 110) and not self.leaving:
             self.leaving = True
-            try:
-                if self.rows:
-                    pos = self.getCurrentListPosition()
-                    if 0 <= pos < len(self.rows):
-                        self.bridge.selected = self.rows[pos][0]
-            finally:
-                self.close()
+            self.close()
         elif action.getId() == 13 and not self.leaving:
             self.bridge.dispatch("stop")
 

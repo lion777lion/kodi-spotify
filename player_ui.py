@@ -16,7 +16,6 @@ from lionlog import event,failed
 class Bridge:
     def __init__(self,ticket):
         self.ticket=ticket
-        self.selected=None
         self.state={'queue':()}
         self.commands=queue.Queue()
         self.lock=threading.RLock()
@@ -108,7 +107,7 @@ def run(ticket):
         # Deliver clicks queued immediately before Back, including Stop.
         if bridge.worker.is_alive():
             bridge.worker.join(1.7)
-        call('leave',ticket=ticket,selected=bridge.selected)
+        call('leave',ticket=ticket)
     if bridge.error:
         xbmcgui.Dialog().notification('Lion Stream',bridge.error,time=4000)
 

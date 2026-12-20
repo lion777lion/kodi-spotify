@@ -9,7 +9,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from shared import read, save
 from lionlog import event, failed
 
-ENDPOINT = 'control045.json'
+ENDPOINT = 'control046.json'
 LOCAL = '127.0.0.1'
 
 
@@ -45,7 +45,6 @@ class Room:
         self.ticket=secrets.token_hex(12)
         self.window=self.ticket
         self.attached=False
-        self.selected=None
         self.commands=queue.Queue()
         self.seen=time.monotonic()
         self.claimed=False
@@ -113,7 +112,6 @@ class Control:
                     if r is self.pending:
                         self.pending=None
                     else:
-                        r.selected=data.get('selected') or r.selected
                         r.window=None
                         r.attached=False
                     return True
@@ -134,7 +132,7 @@ class Control:
                 if action in ('poll','prepare'):
                     snap=r.snapshot
                     if not snap:return {}
-                    result=dict(snap,selected=r.selected)
+                    result=dict(snap)
                     rows=result.pop('queue')
                     if data.get('revision')!=snap['revision']:
                         result['queue']=rows[:500]
