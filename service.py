@@ -85,10 +85,14 @@ if sys.platform == 'win32':
             request = win.getProperty(PROP)
             if request:
                 win.clearProperty(PROP)
-                if track_id(request) == request:
+                if request.startswith("[") or track_id(request) == request:
                     win.setProperty(PROP+'.busy','1')
                     try:
-                        test(request,win,mon)
+                        if request.startswith("["):
+                            from queueplayer import play_page
+                            play_page(request,win,mon,notify)
+                        else:
+                            test(request,win,mon)
                     except LookupError:
                         notify('Не найден CABLE Output (VB-Audio).')
                     except Exception as exc:

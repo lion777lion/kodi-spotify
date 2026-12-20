@@ -9,7 +9,7 @@ class Stream(BaseHTTPRequestHandler):
         pass
 
     def do_HEAD(self):
-        if self.path != self.server.path:
+        if self.path not in self.server.paths:
             self.send_error(404)
             return
         self.send_response(200)
@@ -46,15 +46,18 @@ class Stream(BaseHTTPRequestHandler):
 
 class Bridge(ThreadingHTTPServer):
     daemon_threads = False
-    def __init__(self):
+    def __init__(self, handler=Stream, count=1):
         self.done = threading.Event()
         self.lock = threading.Lock()
         self.path = '/'+secrets.token_urlsafe(24)+'.wav'
         self.signal = False
         self.failure = None
         self.last = 0
-        super().__init__(('127.0.0.1',0), Stream)
+        super().__init__(('127.0.0.1',0), handler)
         self.url = 'http://127.0.0.1:%s%s' % (self.server_port,self.path)
+        self.paths = [self.path] if handler is Stream else [self.path[:-4]+"/%d.wav"%i for i in range(count)]
+        self.urls = ["http://127.0.0.1:%s%s"%(self.server_port,p) for p in self.paths]
+        self.ready = self.active = None
         self.thread = threading.Thread(target=self.serve_forever,args=(.1,))
         self.thread.start()
 

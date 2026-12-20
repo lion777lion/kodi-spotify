@@ -13,11 +13,13 @@ window = gui.Window(10000)
 title = 'Lion Stream'
 
 def menu():
-    for key, label in [('setup','1. Выбрать soloist.exe и ввести ключ'),
-                       ('pair','2. Сопряжение через Spotify Connect'),
-                       ('check','3. Проверить VB-CABLE'),
-                       ('play','4. Запустить трек по ссылке или URI'),
-                       ('stop','Остановить тест')]:
+    plugin.addDirectoryItem(handle,sys.argv[0]+"?liked=0",gui.ListItem(label="Избранные треки"),True)
+    plugin.addDirectoryItem(handle,sys.argv[0]+"?web",gui.ListItem(label="Войти в Spotify Web API"),False)
+    for key, label in [('setup','Выбрать soloist.exe и ввести ключ'),
+                       ('pair','Сопряжение через Spotify Connect'),
+                       ('check','Проверить VB-CABLE'),
+                       ('play','Запустить трек по ссылке или URI'),
+                       ('stop','Остановить воспроизведение')]:
         plugin.addDirectoryItem(handle, sys.argv[0]+'?'+key, gui.ListItem(label=label), False)
     plugin.endOfDirectory(handle, cacheToDisc=False)
 
@@ -46,7 +48,7 @@ def run():
             dialog.ok(title, 'Ключ сохранён для текущего пользователя Windows. Теперь выполни сопряжение.')
         return
     if not read('key.bin') or not os.path.isfile(read('exe').decode()):
-        dialog.ok(title, 'Сначала выполни шаг 1.')
+        dialog.ok(title, 'Сначала выбери soloist.exe и введи ключ.')
         return
     if action == 'pair':
         if not dialog.yesno(title, 'Начать сопряжение? Повторное сопряжение заменит сохранённый сеанс.'):
@@ -85,6 +87,9 @@ def run():
 
 if not action:
     menu()
+elif action == "web" or action.startswith(("liked=","start=")):
+    from favorites import handle_action
+    handle_action(handle,sys.argv[0],action,window)
 else:
     try:
         run()
