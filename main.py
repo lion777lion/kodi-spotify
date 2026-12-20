@@ -8,10 +8,10 @@ from urllib.parse import parse_qsl, urlencode
 import xbmc
 import xbmcgui as gui
 import xbmcplugin as plugin
-from shared import Soloist,read,save,launch,stop,error,track_id
+from shared import Soloist,read,save,launch,stop,error
 from spotify_api import login,session,Problem
 from catalog import fetch
-from metadata import apply,details,names
+from metadata import apply
 
 handle = int(sys.argv[1])
 base = 'plugin://plugin.audio.lionstream/'
@@ -28,9 +28,8 @@ icons = dict(liked='DefaultMusicSongs.png',playlists='DefaultMusicPlaylists.png'
 home = [('liked','Liked Songs'),('playlists','Playlists'),('artists','Artists'),
         ('albums','Albums'),('recent','Recently Played'),
         ('search','Search'),('settings','Settings')]
-controls = [('import_config','Import configuration'),('web','Sign in to Spotify Web API'),('web_manual','Change Spotify Client ID'),('setup','Configure Soloist'),
-            ('pair','Pair with Spotify Connect'),('update','Update Soloist'),
-            ('play','Play a track by link or URI'),('stop','Stop playback'),('options','Playback settings'),('logpath','Show log location')]
+controls = [('authorize','Authorization'),('options','Playback settings'),
+            ('update','Update Soloist'),('logpath','Show log location')]
 
 def url(view,**kwargs):
     return base+'?'+urlencode(dict(view=view,**kwargs))
@@ -156,8 +155,14 @@ def sign_in(client):
     progress=None
     def ready(path):
         nonlocal progress
+        dialog.textviewer('Spotify Web API | Windows sign-in',
+            'Your request is ready in Downloads/LionStream.[CR][CR]'
+            '1. Copy Spotify-Authorize.ps1 and spotify-request.json into the same local folder on your PC.[CR][CR]'
+            '2. Open PowerShell in that folder and run[CR].\\Spotify-Authorize.ps1[CR][CR]'
+            '3. Approve access in the browser. Copy the new spotify-response.json back to Downloads/LionStream on the Pi.[CR][CR]'
+            'Press Back to start checking for the response. Leave the progress window open.')
         progress=gui.DialogProgress()
-        progress.create(title,'Verified: %s[CR]Copy to PC and run Spotify-Authorize.ps1.[CR]Copy spotify-response.json back to Downloads.' % path)
+        progress.create(title,'Verified: %s[CR]Waiting for spotify-response.json in Downloads/LionStream.' % path)
     def cancel(percent):
         progress.update(percent)
         return progress.iscanceled() or mon.abortRequested()
@@ -166,8 +171,6 @@ def sign_in(client):
     finally:
         if progress is not None:
             progress.close()
-    if ok:
-        dialog.ok(title,'Signed in to Spotify Web API.')
     return ok
 
 
@@ -188,6 +191,9 @@ def setup_soloist(key=None):
 
 def pair_soloist():
     check_setup()
+    dialog.textviewer('Spotify Connect | Pair your device',
+        'Open Spotify on a phone or PC on the same local network.[CR][CR]'
+        'Press Back, then confirm pairing in Kodi. In Spotify, play a song, open the device list and select Lion Kodi within 3 minutes.')
     if not dialog.yesno(title,'Pair now? This replaces the existing Spotify Connect session.'):
         return
     progress=gui.DialogProgress()
@@ -208,20 +214,58 @@ def pair_soloist():
             owner.close()
         finally:
             progress.close()
-    dialog.ok(title,'Pairing complete.' if code==0 else ('Pairing timed out.' if code is None else error(code)))
+    if code==0:
+        save('auth_step',b'done')
+        dialog.ok(title,'Spotify Connect paired. Setup complete.')
+    else:
+        dialog.ok(title,'Pairing timed out.' if code is None else error(code))
 
 
-def import_config():
-    from config_import import read_config
-    from pi_runtime import BASE
-    client,key=read_config()
-    if (BASE/'configured').exists() and not dialog.yesno(title,'Replace the saved Soloist API key with the key from Downloads?'):
-        return
-    setup_soloist(key)
-    save('client_id',client.encode('ascii'))
-    dialog.notification(title,'Imported. Remove spotify-config.json from Downloads.',time=4500)
-    if sign_in(client):
-        pair_soloist()
+def authorize():
+    from config_import import prepare_files,read_config
+    from pi_runtime import BASE,EXE
+    prepare_files()
+    web=session()
+    client=read('client_id').decode('ascii',errors='replace') or web.get('client','')
+    configured=(BASE/'configured').exists() and len(client)==32 and client.isascii() and client.isalnum()
+    stage=read('auth_step')
+    if not configured:
+        choice='config'
+    else:
+        needs_web=stage==b'web' or not web or web.get('client')!=client
+        if needs_web:
+            actions=[('web','Continue Spotify Web API sign-in')]
+        elif stage==b'pair':
+            actions=[('pair','Continue Spotify Connect pairing'),('web','Sign in again to Spotify Web API')]
+        else:
+            actions=[('web','Sign in again to Spotify Web API'),('pair','Pair again with Spotify Connect')]
+        actions.append(('config','Replace configuration from file'))
+        selected=dialog.select('Authorization | Saved settings',[label for _,label in actions])
+        if selected<0:return
+        choice=actions[selected][0]
+    if choice=='config':
+        dialog.textviewer('Authorization | Configure on your PC',
+            'Open Downloads/LionStream on the Pi via Samba. The template and PowerShell script are ready.[CR][CR]'
+            '1. Open spotify-config.json in a text editor. Enter your Spotify app Client ID and personal Soloist API key between the empty quotes. Do not enter a client secret.[CR][CR]'
+            '2. In your Spotify app dashboard, check the redirect URI[CR]http://127.0.0.1:43821/callback[CR][CR]'
+            '3. Save the file in Downloads/LionStream. Press Back, then confirm to install Soloist and import the keys.')
+        if not dialog.yesno(title,'Import spotify-config.json now? This replaces any saved Soloist key.'):
+            return
+        client,key=read_config()
+        setup_soloist(key)
+        save('client_id',client.encode('ascii'))
+        save('auth_step',b'web')
+        stage=b'web'
+        dialog.ok(title,'Configuration saved. Remove the filled spotify-config.json from Downloads/LionStream now. Continue to sign in.')
+    elif not EXE.is_file():
+        setup_soloist()
+    if choice!='pair':
+        if not sign_in(client):return
+        if stage!=b'web' and web:
+            dialog.ok(title,'Spotify Web API sign-in complete. Existing pairing preserved.')
+            return
+        save('auth_step',b'pair')
+    pair_soloist()
 
 
 def control():
@@ -233,31 +277,13 @@ def control():
         from lionlog import PATH
         dialog.ok(title,PATH)
         return
-    if action=='stop':
-        call('stop')
-        return
-    if action in ('web','web_manual'):
-        saved=read('client_id').decode('ascii',errors='replace')
-        client=saved or session().get('client','')
-        if action=='web_manual' or not (len(client)==32 and client.isascii() and client.isalnum()):
-            client=dialog.input('Spotify Web API • Client ID',client).strip()
-        if client and sign_in(client) and client!=saved:
-            save('client_id',client.encode('ascii'))
-        return
     if cache('busy',False):
         raise Problem('Stop playback first.')
-    if action=='import_config':
-        import_config()
-    elif action=='setup':
-        key=dialog.input('Personal Soloist API key',type=gui.INPUT_ALPHANUM,option=gui.ALPHANUM_HIDE_INPUT).strip()
-        if key:
-            setup_soloist(key)
-            dialog.ok(title,'Key saved. Pair with Spotify Connect next.')
+    if action=='authorize':
+        authorize()
     elif action=='update':
         setup_soloist()
         dialog.ok(title,'Soloist updated.')
-    elif action=='pair':
-        pair_soloist()
 
 
 def report(message):
@@ -266,32 +292,12 @@ def report(message):
 def check_setup():
     from pi_runtime import BASE,EXE
     if not (BASE/'configured').exists() or not EXE.is_file():
-        raise Problem('Open Settings and configure Soloist first.')
+        raise Problem('Open Settings > Authorization first.')
 
 def resolve():
-    if action=='return_player':
-        rows=None
-    else:
+    if action!='return_player':
         check_setup()
-    if action=='play':
-        value=dialog.input('Spotify link or track URI',read('track').decode())
-        if not value:
-            return None
-        tid=track_id(value)
-        if not tid:
-            raise Problem('Enter an open.spotify.com/track/ link or Spotify track URI.')
-        save('track',('spotify:track:'+tid).encode())
-        index,rows=0,[[tid,'Lion Stream','Spotify']]
-    elif action!='return_player':
         index=int(args['index'])
-        rows=None
-    if rows and len(rows[index])==3 and session():
-        from spotify_api import get
-        try:
-            t=get('tracks/'+rows[index][0],{})
-            rows[index]=[rows[index][0],t['name'],names(t),details(t)]
-        except (Problem,KeyError,ValueError):
-            pass
     import xbmcaddon
     import xbmcvfs
     if xbmc.getSkinDir()!='skin.lion.material' or not xbmcvfs.exists('special://skin/xml/LionStream.xml'):
@@ -307,8 +313,6 @@ def resolve():
     if action=='return_player':
         ticket=call('return_player')
         if not ticket:return
-    elif rows:
-        ticket=call('open',rows=rows,index=index)
     else:
         ticket=call('open',slot=args['slot'],key=args['key'],index=index)
         if not ticket and not call('busy'):
@@ -317,7 +321,7 @@ def resolve():
         raise Problem('The player is already open or closing.')
     xbmc.executebuiltin('RunScript("%s",%s)'%(script.replace('\\','/'),ticket),False)
 
-opening=action in ('play','start','return_player')
+opening=action in ('start','return_player')
 listing=action!='new_search' and action not in dict(controls) and not opening
 success=False
 started=time.monotonic()

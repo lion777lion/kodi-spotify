@@ -8,6 +8,8 @@ import re
 import secrets
 import time
 from pi_runtime import DOWNLOADS
+
+AUTH_DIR = DOWNLOADS / 'LionStream'
 from urllib.parse import urlencode, urlsplit
 from urllib.request import Request, urlopen
 from urllib.error import HTTPError, URLError
@@ -17,7 +19,7 @@ CALLBACK = 'http://127.0.0.1:43821/callback'
 SCOPE = 'user-library-read playlist-read-private playlist-read-collaborative user-follow-read user-read-recently-played'
 PAGE = 50
 AUTH = 'https://accounts.spotify.com/'
-LOGIN = 'Open Settings and select Sign in to Spotify Web API.'
+LOGIN = 'Open Settings and select Authorization.'
 
 class Problem(Exception):
     pass
@@ -55,8 +57,8 @@ def login(client, cancel, ready=None):
     verifier = secrets.token_urlsafe(64)
     challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).decode().rstrip('=')
     state = secrets.token_urlsafe(32)
-    request_file = DOWNLOADS / 'spotify-request.json'
-    response = DOWNLOADS / 'spotify-response.json'
+    request_file = AUTH_DIR / 'spotify-request.json'
+    response = AUTH_DIR / 'spotify-response.json'
     obj = dict(client_id=client, state=state, code_challenge=challenge)
     publish_request(request_file,obj)
     if ready:
@@ -99,7 +101,7 @@ def request(req):
             delay = exc.headers.get('Retry-After','')
             raise Problem('Spotify rate limit. '+('Try again in '+delay+' seconds.' if delay.isdigit() else 'Try again later.'))
         if exc.code == 403:
-            raise Problem('Spotify denied access (403). Check account permissions and sign in again under Settings.')
+            raise Problem('Spotify denied access (403). Check account permissions and sign in again under Settings > Authorization.')
         raise
     except (OSError,URLError,ValueError) as exc:
         failed('api.failure',exc)

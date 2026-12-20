@@ -58,7 +58,7 @@ try {
             $body = @{state=$request.state;code=$fields.code} | ConvertTo-Json -Compress
             [IO.File]::WriteAllText($responsePath,$body,[Text.UTF8Encoding]::new($false))
             $done = $true
-            $page = "HTTP/1.1 200 OK`r`nContent-Type: text/plain`r`nCache-Control: no-store`r`nConnection: close`r`n`r`nCopy spotify-response.json to Downloads on your Pi now. You can close this tab."
+            $page = "HTTP/1.1 200 OK`r`nContent-Type: text/plain`r`nCache-Control: no-store`r`nConnection: close`r`n`r`nCopy spotify-response.json to Downloads/LionStream on your Pi now. You can close this tab."
             $bytes = [Text.Encoding]::ASCII.GetBytes($page)
             $stream.Write($bytes,0,$bytes.Length)
         } catch [IO.IOException] {
@@ -67,4 +67,4 @@ try {
     }
 } finally { $listener.Stop() }
 if (!$done) { throw 'Sign-in timed out. Create a fresh request in Kodi.' }
-Write-Host 'Copy spotify-response.json to Downloads on your Pi now.'
+Write-Host 'Copy spotify-response.json to Downloads/LionStream on your Pi now.'
