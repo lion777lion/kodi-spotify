@@ -10,12 +10,12 @@ class Resume:
 
     def change(self, paused, index, now):
         self.pending = not paused
-        self.stream.hold(index if self.pending else None)
+        self.stream.hold()
         self.start = now
         self.query = now + .35
         self.sent = False
         self.link.command('pause' if paused else 'play')
-        event('player.pause', enabled=paused, block=self.stream.sequence)
+        event('player.pause', enabled=paused, tick_ms=self.stream.sequence)
 
     def observe(self, msg, marker, now):
         if not self.pending:
@@ -43,19 +43,15 @@ class Resume:
 
     def release(self, reason, marker, now):
         self.pending = False
-        if self.sent:
-            # Exclude audio captured while paused. Keep up to 500 ms from
-            # after the actual play command if the acknowledgement was late.
-            marker=max(self.floor,marker-10)
-        self.stream.release(marker, resumed=self.sent)
-        event('resume.release', reason=reason, block=marker, wait_ms=int((now-self.start)*1000))
+        self.stream.release()
+        event('resume.release', reason=reason, tick_ms=marker, wait_ms=int((now-self.start)*1000))
 
     def tick(self, now):
         if self.pending and now >= self.query:
             self.link.command('get_state')
             self.query = now + .65
         if self.pending and now-self.start >= 2:
-            # Older builds may omit transport events. Never leave HTTP suspended.
+            # Older builds may omit transport events. Never leave the capture gate closed.
             self.release('timeout', self.stream.sequence, now)
 
 
@@ -113,13 +109,13 @@ class SourceState:
         if kind=='position_sync':
             pos=msg.get('position') or {}
             self.position=pos.get('position_ms',0)
-            event('source.sync',speed=pos.get('speed'),position_ms=self.position,block=marker)
+            event('source.sync',speed=pos.get('speed'),position_ms=self.position,tick_ms=marker)
             if pos.get('speed')==1:
                 self.playing=True
                 self.idle=None
         if not paused and not resume.pending and self.playing and stream.paused:
-            stream.release(marker)
-            event('source.gate_open',block=marker)
+            stream.release()
+            event('source.gate_open',tick_ms=marker)
         if not uri or uri==self.uri:
             resume.observe(msg,marker,now)
 

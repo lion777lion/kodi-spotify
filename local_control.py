@@ -42,7 +42,6 @@ class Request:
         self.ready = threading.Event()
         self.cancel = threading.Event()
         self.urls = None
-        self.selection = (None, None, False)
         self.error = None
 
     def publish(self,urls):
@@ -112,15 +111,6 @@ class Control:
                 return self.pages.get(data['slot'],[])
             if action=='album':
                 return self.albums.get(data['key'],{})
-            if action=='resolved':
-                req=self.current
-                if not req or req.cancel.is_set():
-                    return False
-                target,ticket,confirmed=req.selection
-                if not ticket or ticket!=data.get('ticket') or confirmed:
-                    return False
-                req.selection=(target,ticket,True)
-                return True
             if action!='resolve':
                 raise ValueError()
             rows,index=data['rows'],data['index']
@@ -129,12 +119,7 @@ class Control:
             ids=[row[0] for row in rows]
             req=self.pending or self.current
             reuse=bool(req and not req.cancel.is_set() and req.ids==ids and req.urls)
-            ticket=None
-            if reuse:
-                # A resolver can be called for a probe. Never start audio here.
-                ticket=secrets.token_hex(8)
-                req.selection=(index,ticket,False)
-            else:
+            if not reuse:
                 for old in (self.pending,self.current):
                     if old:
                         old.interrupt()
@@ -147,7 +132,7 @@ class Control:
             return {}
         if req.error:
             return {'error':req.error}
-        return {'path':req.urls[index], 'reuse':reuse,'ticket':ticket}
+        return {'path':req.urls[index], 'reuse':reuse}
 
 
 class Handler(BaseHTTPRequestHandler):

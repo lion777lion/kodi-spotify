@@ -1,11 +1,11 @@
 <?xml version="1.0" encoding="UTF-8"?>
-<addon id="plugin.audio.lionstream" name="Lion Stream" version="0.3.9" provider-name="Lion">
-  <requires><import addon="xbmc.python" version="3.0.0"/></requires>
+<addon id="plugin.audio.lionstream" name="Lion Stream" version="0.4.0" provider-name="Lion">
+  <requires><import addon="xbmc.python" version="3.0.0"/><import addon="audiodecoder.lionpcm" version="0.0.3"/></requires>
   <extension point="xbmc.python.pluginsource" library="main.py"><provides>audio</provides></extension>
   <extension point="xbmc.service" library="service.py"/>
   <extension point="xbmc.addon.metadata">
     <summary lang="en_GB">Spotify library and playback for Windows x64</summary>
     <description lang="en_GB">Unofficial Spotify Soloist bridge. Requires Soloist, Premium and VB-CABLE. Use a dedicated cable output for Soloist only.</description>
-    <platform>windows</platform>
+    <platform>windows-x86_64</platform>
   </extension>
 </addon>

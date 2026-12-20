@@ -141,16 +141,8 @@ def error(code):
     return ('This Soloist build has expired. Update Soloist.' if code == 10 else
             'Soloist exited (code %s). See lionstream.log.' % code)
 
-def wav_mode():
-    mode=setting('wav')
-    if mode in ('1','2'):
-        return 'Standard' if mode=='2' else 'Short blocks'
-    return 'Standard' if read('wav036')==b'standard' else 'Short blocks'
-
 def configure_audio(item):
-    item.setMimeType('audio/wav')
     item.setContentLookup(False)
-    item.setProperty('IsInternetStream','true')
     item.setProperty('IsPlayable','true')
 
 def audio_item(path,row):

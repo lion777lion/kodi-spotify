@@ -18,7 +18,6 @@ class Observer(xbmc.Monitor):
         self.paused=False
         self.stopped_at=self.av_started=0.0
         self.modes={}
-        self.prefetch=False
         self.busy=True
 
     def set_pause(self,value,origin):
@@ -68,11 +67,6 @@ class PlaybackEvents(xbmc.Player):
     def __init__(self,monitor):
         super().__init__()
         self.monitor=monitor
-
-    def onQueueNextItem(self):
-        if self.monitor.busy:
-            self.monitor.prefetch=True
-            event('kodi.prefetch')
 
     def onAVStarted(self):
         if self.monitor.busy:

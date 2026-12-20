@@ -1,8 +1,6 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <settings>
   <category label="32000">
-    <setting id="wav" type="enum" label="32001" lvalues="32002|32003|32004" default="0"/>
-    <setting id="recover" type="bool" label="32005" default="true"/>
     <setting id="cache_mb" type="number" label="32006" default="512"/>
     <setting id="endpoint" type="text" label="32007" default=""/>
     <setting id="logging" type="bool" label="32008" default="true"/>
