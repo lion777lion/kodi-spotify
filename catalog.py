@@ -5,14 +5,14 @@ from metadata import details
 def artists(t):
     return ', '.join(a.get('name','') for a in t.get('artists') or [] if a)
 
-def fetch(kind, key='', offset=0, cursor='', query='', category='track', album_info=None):
+def fetch(kind, key='', offset=0, cursor='', query='', album_info=None):
     params = dict(limit=PAGE,offset=offset)
     scope = ''
     wrap = ''
     entity = 'track'
     if kind == 'liked':
         path = 'me/tracks'
-    elif kind in ('playlists','made'):
+    elif kind == 'playlists':
         path,scope,entity = 'me/playlists','playlist-read-private','playlist'
     elif kind == 'artists':
         path,scope,entity = 'me/following','user-follow-read','artist'
@@ -26,9 +26,8 @@ def fetch(kind, key='', offset=0, cursor='', query='', category='track', album_i
         params = dict(limit=PAGE)
         if cursor:
             params['before']=cursor
-    elif kind == 'results' and category in ('track','artist','album','playlist'):
-        path,entity,wrap = 'search',category,category+'s'
-        params.update(q=query,type=category,limit=10)
+    elif kind == 'results':
+        return search(query,offset)
     elif key and track_id(key)==key and kind in ('album','artist','playlist'):
         path = {'album':'albums/%s/tracks','artist':'artists/%s/albums',
                 'playlist':'playlists/%s/items'}[kind]%key
@@ -42,6 +41,20 @@ def fetch(kind, key='', offset=0, cursor='', query='', category='track', album_i
     if kind=='album':
         parent = album_info or {}
     page = result.get(wrap) or {} if wrap else result
+    entries = parse_items(page,kind,entity,parent)
+    nxt = {}
+    if page.get('next'):
+        if kind in ('artists','recent'):
+            direction = 'after' if kind=='artists' else 'before'
+            token = (page.get('cursors') or {}).get(direction)
+            if token and str(token)!=cursor:
+                nxt = dict(cursor=str(token))
+        else:
+            nxt = dict(offset=offset+int(page.get('limit') or params['limit']))
+    return entries,nxt
+
+
+def parse_items(page,kind,entity,parent):
     entries = []
     for entry in page.get('items') or []:
         if not entry:
@@ -59,19 +72,21 @@ def fetch(kind, key='', offset=0, cursor='', query='', category='track', album_i
         if not ident:
             continue
         owner = obj.get('owner') or {}
-        if kind=='made' and owner.get('id')!='spotify':
-            continue
         sub = {'artist':'','playlist':owner.get('display_name') or '',
                'album':artists(obj),'track':artists(obj)}[entity]
         meta = details(obj,obj if entity=='album' else parent)
         entries.append((entity,ident,obj.get('name') or ident,sub,meta))
-    nxt = {}
-    if page.get('next'):
-        if kind in ('artists','recent'):
-            direction = 'after' if kind=='artists' else 'before'
-            token = (page.get('cursors') or {}).get(direction)
-            if token and str(token)!=cursor:
-                nxt = dict(cursor=str(token))
-        else:
-            nxt = dict(offset=offset+int(page.get('limit') or params['limit']))
-    return entries,nxt
+    return entries
+
+
+def search(query,offset):
+    from itertools import zip_longest
+    types=('track','artist','album','playlist')
+    if not 0 <= offset <= 990 or not 1 <= len(query.strip()) <= 250:
+        raise Problem('Enter a search term of up to 250 characters.')
+    result=get('search',dict(q=query,type=','.join(types),limit=10,offset=offset))
+    pages=[result.get(t+'s') or {} for t in types]
+    groups=[parse_items(page,'results',t,{}) for page,t in zip(pages,types)]
+    rows=[row for batch in zip_longest(*groups) for row in batch if row]
+    more=offset+10<=990 and any(page.get('next') for page in pages)
+    return rows,dict(offset=offset+10) if more else {}

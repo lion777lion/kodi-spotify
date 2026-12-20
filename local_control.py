@@ -9,7 +9,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from shared import read, save
 from lionlog import event, failed
 
-ENDPOINT = 'control041.json'
+ENDPOINT = 'control042.json'
 LOCAL = '127.0.0.1'
 
 
@@ -38,7 +38,8 @@ def call(action, **data):
 
 class Room:
     """One UI lease. No playback until a window has subscribed."""
-    def __init__(self,index,rows):
+    def __init__(self,index,rows,source=None):
+        self.source=source
         self.rows=rows
         self.index=index
         self.ticket=secrets.token_hex(12)
@@ -53,7 +54,8 @@ class Control:
     def __init__(self):
         self.lock=threading.Lock()
         self.room=None
-        self.pages,self.albums={},{}
+        self.albums={}
+        self.sources={}
         self.closed=False
 
     def stop(self):
@@ -69,10 +71,12 @@ class Control:
             if action=='busy':
                 return bool(r)
             if action=='open':
-                rows,index=data['rows'],data['index']
-                if r or not 0<=index<len(rows)<=50:
+                source=self.sources.get(data.get('slot'))
+                rows=source.rows if source else data.get('rows',[])
+                index=data['index']
+                if r or not 0<=index<len(rows) or (source and rows[index][0]!=data['key']):
                     return None
-                self.room=Room(index,rows)
+                self.room=Room(index,rows,source)
                 return self.room.ticket
             if action=='stop':
                 if r:
@@ -92,26 +96,50 @@ class Control:
                 if not r.claimed:return None
                 r.seen=time.monotonic()
                 if action=='poll':
-                    return r.snapshot or {}
+                    snap=r.snapshot
+                    if not snap:return {}
+                    result=dict(snap)
+                    rows=result.pop('queue')
+                    if data.get('revision')!=snap['revision']:
+                        result['queue']=rows[:500]
+                        result['count']=len(rows)
+                    return result
                 cmd=data['cmd']
                 if cmd not in ('play_pause','stop','previous','next','shuffle','repeat','play_item'):
                     raise ValueError()
                 r.commands.put((cmd,data.get('key')))
                 return True
+            if action=='slice':
+                if not r or r.ticket!=data['ticket'] or r.closed:return None
+                r.seen=time.monotonic()
+                if r.snapshot['revision']!=data['revision']:return None
+                start=data['start']
+                return r.snapshot['queue'][start:start+500]
+            if action=='register':
+                from sources import Source
+                src=Source(data['kind'],data['params'],data['entries'],data['nxt'])
+                self.sources[src.slot]=src
+                while len(self.sources)>12:
+                    self.sources.pop(next(iter(self.sources)))
+                return src.slot
+            if action=='refresh':
+                for src in reversed(self.sources.values()):
+                    if (src.refresh_until>time.monotonic() and src.kind==data['kind']
+                            and src.params==data['params']):
+                        src.refresh_until=0
+                        src.shown=len(src.entries)
+                        return [src.slot,src.shown]
+                return None
+            if action=='entries':
+                src=self.sources[data['slot']]
+                start=data['start']
+                return src.entries[start:min(src.shown,start+100)]
             if action=='store':
                 for key,value in data.get('albums',{}).items():
                     self.albums[key]=value
                 while len(self.albums)>512:
                     self.albums.pop(next(iter(self.albums)))
-                if not data.get('rows'):
-                    return ''
-                slot=secrets.token_hex(8)
-                self.pages[slot]=data['rows']
-                if len(self.pages)>32:
-                    self.pages.pop(next(iter(self.pages)))
-                return slot
-            if action=='page':
-                return self.pages.get(data['slot'],[])
+                return True
             if action=='album':
                 return self.albums.get(data['key'],{})
             raise ValueError()

@@ -55,12 +55,18 @@ class LionStreamWindow(xbmcgui.WindowXML):
         wanted = self.rows[old][0] if self.rows and 0 <= old < len(self.rows) else current
         items = []
         index = 0
-        for i, (key, title, duration) in enumerate(rows):
+        append = bool(self.rows and rows[:len(self.rows)] == self.rows)
+        start = len(self.rows) if append else 0
+        for i, (key, title, duration) in enumerate(rows[start:], start):
             item = xbmcgui.ListItem(label=title, label2=clock(duration) if duration else "")
             item.setProperty("LS.Key", key)
             items.append(item)
             if key == wanted:
                 index = i
+        if append:
+            self.addItems(items)
+            self.rows = rows
+            return
         self.clearList()
         self.rows = rows
         if items:

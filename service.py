@@ -6,6 +6,7 @@ import xbmcgui
 from lionlog import event, failed, start_session
 from local_control import Server
 from direct import Player
+from sources import Loader
 
 
 def notice(message):
@@ -19,9 +20,11 @@ def run():
     server.start()
     event('service.start',python=sys.version_info.minor)
     control=server.control
+    loader=Loader(control,notice)
     player=None
     try:
         while not monitor.waitForAbort(.05):
+            loader.tick()
             with control.lock:
                 r=control.room
                 if not r:continue
@@ -51,6 +54,7 @@ def run():
         try:
             if player:player.halt()
         finally:
+            loader.stopped=True
             server.close()
             event('service.exit')
 

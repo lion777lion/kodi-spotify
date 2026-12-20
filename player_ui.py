@@ -52,11 +52,20 @@ class Bridge:
                 else:
                     if not call('command',ticket=self.ticket,cmd=cmd,key=key):
                         raise Unavailable('The playback session ended.')
-                snap=call('poll',ticket=self.ticket)
+                snap=call('poll',ticket=self.ticket,revision=self.state.get('revision'))
                 if snap is None:
                     raise Unavailable('The playback session ended.')
                 if not snap:continue
-                rows=tuple(map(tuple,snap['queue']))
+                rows=self.state['queue']
+                if 'queue' in snap:
+                    batch=snap['queue']
+                    count=snap.pop('count')
+                    while len(batch)<count:
+                        more=call('slice',ticket=self.ticket,revision=snap['revision'],start=len(batch))
+                        if not more:break
+                        batch.extend(more)
+                    if len(batch)!=count:continue
+                    rows=tuple(map(tuple,batch))
                 with self.lock:
                     if not self.callback:return
                     snap['queue']=self.state['queue'] if rows==self.state['queue'] else rows

@@ -10,7 +10,7 @@ import xbmcvfs
 
 from options import flag
 VERBOSE=flag('logging')
-VERSION='0.4.1'
+VERSION='0.4.2'
 BASE=xbmcvfs.translatePath(xbmcaddon.Addon('plugin.audio.lionstream').getAddonInfo('profile'))
 PATH=os.path.join(BASE,'lionstream.log')
 RUN=secrets.token_hex(3)

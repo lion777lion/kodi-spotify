@@ -5,6 +5,7 @@ import time
 from lionlog import event
 from shared import launch,stop,error,track_id
 from session import Session
+from metadata import best_image,merge_cover
 
 
 def entity(item):
@@ -12,9 +13,8 @@ def entity(item):
     artists=[((c.get('entity') or c).get('decorations',{}).get('identity') or {}).get('name','')
              for c in d.get('creators') or []]
     covers=(d.get('visual_identity') or {}).get('cover') or []
-    art=next((v['url'] for v in covers if (v.get('url') or '').startswith('https://')),'')
     return ((d.get('identity') or {}).get('name',''),', '.join(filter(None,artists)),
-            {'duration':(d.get('playback') or {}).get('duration_ms',0),'art':art})
+            (d.get('playback') or {}).get('duration_ms',0),best_image(covers))
 
 
 class Player:
@@ -22,11 +22,14 @@ class Player:
         self.room=room
         self.notice=notice
         self.rows={}
-        for i,row in enumerate(room.rows):
+        for i,row in enumerate(list(room.rows)):
             if not row[0] or track_id(row[0])!=row[0]:
                 raise ValueError('track')
             key=room.ticket[:8]+'-'+str(i)
             self.rows[key]=('spotify:track:'+row[0],row[1],row[2],row[3] if len(row)>3 else {})
+        self.loaded=len(self.rows)
+        self.revision=0
+        self.waiting=None
         self.order=list(self.rows)
         self.key=self.order[room.index]
         self.shuffle=False
@@ -45,6 +48,27 @@ class Player:
         self.rows_cache=None
         self.reconnecting=False
 
+    def extend(self):
+        new=[]
+        for row in self.room.rows[self.loaded:]:
+            key=self.room.ticket[:8]+'-'+str(self.loaded)
+            self.rows[key]=('spotify:track:'+row[0],row[1],row[2],row[3])
+            new.append(key)
+            self.loaded+=1
+        if new:
+            if self.shuffle:
+                start=self.order.index(self.key)+1
+                tail=self.order[start:]+new
+                random.shuffle(tail)
+                self.order[start:]=tail
+            else:
+                self.order.extend(new)
+            self.rows_cache=None
+        if self.waiting is not None:
+            auto=self.waiting
+            self.waiting=None
+            self.step(1,auto)
+
     def position(self):
         value=self.anchor
         if self.mode=='playing':
@@ -54,11 +78,12 @@ class Player:
 
     def snapshot(self):
         if self.rows_cache is None:
-            self.rows_cache=tuple((key,self.rows[key][1],self.rows[key][3].get('duration',0)) for key in self.order)
+            self.revision+=1
+            self.rows_cache=tuple((key,self.rows[key][1],self.rows[key][3].get('duration',0)) for key in self.rows)
         _,title,artist,meta=self.rows[self.key]
         return dict(title=title,artist=artist,cover=meta.get('art',''),current=self.key,
                     duration_ms=meta.get('duration',0),position_ms=(self.position()//1000)*1000,
-                    status=self.mode,shuffle=self.shuffle,repeat=self.repeat,queue=self.rows_cache)
+                    status=self.mode,shuffle=self.shuffle,repeat=self.repeat,queue=self.rows_cache,revision=self.revision)
 
     def start(self):
         self.mode='buffering'
@@ -73,6 +98,7 @@ class Player:
         self.proc=self.link=None
         self.auth=self.active=self.reconnecting=False
         self.mode='idle'
+        self.waiting=None
         self.pending=self.actions=None
         self.neighbours={}
         self.anchor=self.speed=self.idle_at=self.deadline=0
@@ -89,8 +115,6 @@ class Player:
         self.link.command(name,**args)
 
     def modes(self):
-        if self.allowed('shuffle'):
-            self.send('set_shuffle',enabled=self.shuffle)
         if self.allowed('set_repeat'):
             if self.repeat=='track':
                 self.send('set_repeat_context',enabled=False)
@@ -111,6 +135,7 @@ class Player:
 
     def select(self,key,skip=None):
         if key not in self.rows:return
+        self.waiting=None
         self.key=key
         self.anchor=self.speed=self.idle_at=0
         self.mode='buffering'
@@ -135,6 +160,10 @@ class Player:
         at=self.order.index(self.key)+delta
         if automatic and self.repeat=='track':
             return self.select(self.key)
+        if at>=len(self.order) and self.room.source and (self.room.source.nxt or len(self.room.rows)>self.loaded):
+            self.waiting=automatic
+            self.idle_at=0
+            return
         if not 0<=at<len(self.order):
             if self.repeat!='context':
                 if automatic:self.halt()
@@ -161,9 +190,7 @@ class Player:
             self.step(1 if cmd=='next' else -1)
             return
         if cmd=='shuffle':
-            if self.auth and not self.allowed('shuffle'):return
             self.change_order(not self.shuffle)
-            if self.auth:self.send('set_shuffle',enabled=self.shuffle)
         elif cmd=='repeat':
             if self.auth and not self.allowed('set_repeat'):return
             self.repeat={'off':'context','context':'track','track':'off'}[self.repeat]
@@ -188,7 +215,7 @@ class Player:
             start=self.order.index(self.key)+1
             key=next((k for k in self.order[start:]+self.order[:start] if self.rows[k][0]==uri),None)
             if not key:
-                key=self.room.ticket[:8]+'-'+str(len(self.rows))
+                key=self.room.ticket[:8]+'-remote-'+str(len(self.rows))
                 self.rows[key]=(uri,'Spotify','',{})
                 self.order.insert(start,key)
                 self.rows_cache=None
@@ -197,12 +224,16 @@ class Player:
             self.stamp=time.monotonic()
             self.actions=None
             self.send('get_queue',limit=0)
-        title,artist,meta=entity(item)
+        title,artist,duration,cover=entity(item)
         old=self.rows[self.key]
-        if title or artist or any(meta.values()):
-            self.rows[self.key]=(uri,title or old[1],artist or old[2],
-                                  {**old[3],**{k:v for k,v in meta.items() if v}})
-            self.rows_cache=None
+        meta=merge_cover(old[3],cover)
+        if duration:
+            meta={**meta,'duration':duration}
+        updated=(uri,title or old[1],artist or old[2],meta)
+        if updated!=old:
+            self.rows[self.key]=updated
+            if updated[1]!=old[1] or meta.get('duration')!=old[3].get('duration'):
+                self.rows_cache=None
 
     def observe(self,msg):
         kind=msg.get('type')
@@ -264,7 +295,6 @@ class Player:
         if kind in ('playback_state','options_changed'):
             opts=msg.get('options') or {}
             if opts.get('repeat') in ('off','track','context'):self.repeat=opts['repeat']
-            if isinstance(opts.get('shuffle'),bool):self.change_order(opts['shuffle'])
         status=msg.get('status')
         if status in ('idle','playing','paused','buffering'):
             if status=='idle':
@@ -287,6 +317,7 @@ class Player:
                 self.mode='playing'
 
     def tick(self):
+        self.extend()
         if self.proc and self.proc.poll() is not None:
             raise RuntimeError(error(self.proc.poll()))
         for _ in range(64):

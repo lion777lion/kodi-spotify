@@ -1,4 +1,5 @@
 from lionlog import event, failed, elapsed
+import json
 import os
 import sys
 import time
@@ -21,11 +22,11 @@ title = 'Lion Stream'
 icons = dict(liked='DefaultMusicSongs.png',playlists='DefaultMusicPlaylists.png',
              artists='DefaultMusicArtists.png',albums='DefaultMusicAlbums.png',
              recent='DefaultMusicRecentlyPlayed.png',search='DefaultMusicSearch.png',
-             made='DefaultMusicGenres.png',settings='DefaultAddonService.png',
+             settings='DefaultAddonService.png',
              playlist='DefaultMusicPlaylists.png',artist='DefaultArtist.png',
              album='DefaultAlbumCover.png',track='DefaultAudio.png')
 home = [('liked','Liked Songs'),('playlists','Playlists'),('artists','Artists'),
-        ('albums','Albums'),('made','Made For You'),('recent','Recently Played'),
+        ('albums','Albums'),('recent','Recently Played'),
         ('search','Search'),('settings','Settings')]
 controls = [('web','Sign in to Spotify Web API'),('setup','Configure Soloist'),
             ('pair','Pair with Spotify Connect'),
@@ -49,6 +50,32 @@ def cache(action,default,**data):
     except Unavailable:
         return default
 
+def history():
+    try:
+        values=json.loads(read('search-history.json') or b'[]')
+    except ValueError:
+        return []
+    if not isinstance(values,list):
+        return []
+    return [q for q in values if isinstance(q,str) and q.strip()][:30]
+
+def remember(query):
+    previous=history()
+    updated=[query]+[q for q in previous if q.casefold()!=query.casefold()][:29]
+    if updated!=previous:
+        try:
+            save('search-history.json',json.dumps(updated,ensure_ascii=False).encode())
+        except OSError as exc:
+            failed('history.write_failed',exc)
+
+def new_search():
+    q=dialog.input('Search Spotify').strip()
+    if not q:
+        return
+    if len(q)>250:
+        raise Problem('Enter a search term of up to 250 characters.')
+    xbmc.executebuiltin('Container.Update("%s")'%url('results',query=q))
+
 def directory():
     plugin.setProperty(handle,'Lion.ViewMode','tiles' if action=='home' else 'list')
     plugin.addSortMethod(handle,plugin.SORT_METHOD_UNSORTED,'%L','%h')
@@ -62,52 +89,67 @@ def directory():
             plugin.addDirectoryItem(handle,url(v),li,False)
         return
     if action=='search':
-        for cat in ('track','artist','album','playlist'):
-            folder('results',cat.title()+'s',category=cat)
+        plugin.addDirectoryItem(handle,url('new_search'),item('Search Spotify','search'),False)
+        for q in history():
+            folder('results',q,query=q)
         return
-    if action=='results' and not args.get('query'):
-        q = dialog.input('Search '+args.get('category','track')+'s').strip()
-        if not q:
-            return False
-        args['query']=q
-    if 'offset' in args:
-        args['offset']=int(args['offset'])
+    if action=='results':
+        args.pop('category',None)
+    args.pop('offset',None)
+    args.pop('cursor',None)
     if action=='album':
         args['album_info']=cache('album',{},key=args.get('key',''))
-    entries,nxt = fetch(action,**args)
-    args.pop('album_info',None)
-    if action=='made':
-        # Skip empty pages of user playlists, bounding requests in large libraries.
-        for _ in range(4):
-            if entries or not nxt:
-                break
-            args.update(nxt)
-            entries,nxt=fetch(action,**args)
+    refresh=cache('refresh',None,kind=action,params=args)
+    if refresh:
+        slot,count=refresh
+        entries=[]
+        for start in range(0,count,100):
+            entries.extend(call('entries',slot=slot,start=start))
+        nxt={}
+    else:
+        entries,nxt=fetch(action,**args)
+        seen=set()
+        while not entries and nxt and tuple(sorted(nxt.items())) not in seen:
+            seen.add(tuple(sorted(nxt.items())))
+            entries,nxt=fetch(action,**dict(args,**nxt))
+        if not entries:nxt={}
+        if action=='results':
+            remember(args['query'])
+        slot=cache('register','',kind=action,params=args,entries=entries,nxt=nxt)
+        if not slot:
+            while nxt and tuple(sorted(nxt.items())) not in seen:
+                seen.add(tuple(sorted(nxt.items())))
+                more,nxt=fetch(action,**dict(args,**nxt))
+                entries.extend(more)
+    if slot:
+        plugin.setProperty(handle,'LionStream.Source',slot)
     event('directory.items',count=len(entries),more=bool(nxt))
     if entries:
-        plugin.setContent(handle,{'track':'songs','album':'albums','artist':'artists'}.get(entries[0][0],'files'))
+        plugin.setContent(handle,'files' if action=='results' else {'track':'songs','album':'albums','artist':'artists'}.get(entries[0][0],'files'))
     tracks = [(tid,name,sub,meta) for kind,tid,name,sub,meta in entries if kind=='track']
     if tracks:
         event('directory.tracks',duration=sum(bool(t[3].get('duration')) for t in tracks),
               album=sum(bool(t[3].get('album')) for t in tracks),art=sum(bool(t[3].get('art')) for t in tracks))
     albums={tid:dict(name=name,release_date=str(meta['year'] or ''),artists=[dict(name=sub)],
-                     images=[dict(url=meta['art'])]) for kind,tid,name,sub,meta in entries if kind=='album'}
-    if tracks or albums:
-        slot=cache('store','',rows=tracks,albums=albums)
-    for index,(kind,tid,name,sub,meta) in enumerate(entries):
-        li = item(name,kind,sub,meta['art'])
+                     images=[dict(url=meta['art'],width=meta.get('art_pixels'))]) for kind,tid,name,sub,meta in entries if kind=='album'}
+    for start in range(0,len(entries),100):
+        batch={row[1]:albums[row[1]] for row in entries[start:start+100] if row[0]=='album'}
+        if batch:cache('store','',albums=batch)
+    index=0
+    for kind,tid,name,sub,meta in entries:
+        info=' • '.join(filter(None,(kind.title(),sub))) if action=='results' else sub
+        li = item(name,kind,info,meta['art'])
         if kind=='album':
             apply(li,(tid,name,sub,meta))
         if kind=='track':
             apply(li,tracks[index])
             link=url('start',slot=slot,index=index,key=tid)
+            index+=1
         else:
             link=url(kind,key=tid)
         plugin.addDirectoryItem(handle,link,li,kind!='track')
-    if nxt:
-        folder(action,'Next page',**dict(args,**nxt))
-    elif not entries:
-        dialog.ok(title,'No saved Spotify playlists found.' if action=='made' else 'No available items.')
+    if not entries and not nxt:
+        dialog.ok(title,'No available items.')
 
 def control():
     if action=='options':
@@ -195,13 +237,8 @@ def resolve():
         index,rows=0,[[tid,'Lion Stream','Spotify']]
     else:
         index=int(args['index'])
-        rows=call('page',slot=args['slot'])
-        if not 0<=index<len(rows) or rows[index][0]!=args['key']:
-            event('resolve.cache_miss')
-            if not track_id(args['key']):
-                raise Problem('Reopen this list to refresh its contents.')
-            index,rows=0,[[args['key'],'Lion Stream','Spotify']]
-    if len(rows[index])==3 and session():
+        rows=None
+    if rows and len(rows[index])==3 and session():
         from spotify_api import get
         try:
             t=get('tracks/'+rows[index][0],{})
@@ -216,19 +253,26 @@ def resolve():
         raise Problem('Stop Kodi playback before starting Lion Stream.')
     path=xbmcvfs.translatePath(xbmcaddon.Addon('plugin.audio.lionstream').getAddonInfo('path'))
     script=os.path.join(path,'player_ui.py')
-    ticket=call('open',rows=rows,index=index)
+    if rows:
+        ticket=call('open',rows=rows,index=index)
+    else:
+        ticket=call('open',slot=args['slot'],key=args['key'],index=index)
+        if not ticket and not call('busy'):
+            raise Problem('Reopen this list to refresh its contents.')
     if not ticket:
         raise Problem('The player is already open or closing.')
     xbmc.executebuiltin('RunScript("%s",%s)'%(script.replace('\\','/'),ticket),False)
 
 opening=action in ('play','start')
-listing=action not in dict(controls) and not opening
+listing=action!='new_search' and action not in dict(controls) and not opening
 success=False
 started=time.monotonic()
-views={'home','liked','playlists','artists','albums','made','recent','search','results','artist','album','playlist','start','settings'}|set(dict(controls))
+views={'home','liked','playlists','artists','albums','recent','search','new_search','results','artist','album','playlist','start','settings'}|set(dict(controls))
 event('ui.open',action=action if action in views else 'unknown',offset=int(args['offset']) if args.get('offset','').isdigit() and len(args['offset'])<10 else 0)
 try:
-    if opening:
+    if action=='new_search':
+        new_search()
+    elif opening:
         resolve()
     elif listing:
         success=directory() is not False
