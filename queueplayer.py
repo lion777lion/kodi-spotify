@@ -1,9 +1,8 @@
 """Kodi owns playlist order. Soloist owns the playback cache and transport."""
-import json
 import time
 import xbmc
 from lionlog import Watch, event, elapsed
-from shared import playback_failure, PROP, track_id, launch, stop, error, audio_item
+from shared import playback_failure, track_id, launch, stop, error, audio_item
 from bridge import Bridge, Stream
 from session import Session
 from cable import device
@@ -11,11 +10,10 @@ from playback_sync import Resume, Lookahead
 
 from play_order import slot_at, following, window_slots, playback_index, extend_playlist
 
-def prepare_source(proc,stream,link,opened,watch,monitor,window,reply,abort):
+def prepare_source(proc,stream,link,opened,watch,monitor,request,abort):
     """Wait for auth and a live capture before exposing any playback URL."""
     authenticated=False
     until=opened+7.5
-    heartbeat=0
     while not monitor.waitForAbort(.05):
         now=time.monotonic()
         watch.mark('source.prepare')
@@ -27,11 +25,7 @@ def prepare_source(proc,stream,link,opened,watch,monitor,window,reply,abort):
         if stream.failure:
             abort('VB-CABLE error: '+stream.failure)
             return
-        if now>=heartbeat:
-            window.setProperty(PROP+'.alive',str(time.time()))
-            heartbeat=now+1
-        if window.getProperty(PROP):
-            window.setProperty(reply,'cancelled')
+        if request.cancel.is_set():
             return
         for _ in range(32):
             if link.inbox.empty():
@@ -56,14 +50,13 @@ def prepare_source(proc,stream,link,opened,watch,monitor,window,reply,abort):
         return
     return True
 
-def play_page(request, window, monitor, notify=None):
-    start, rows, token = json.loads(request)
+def play_page(request, monitor, player):
+    start, rows, token = request.index, request.rows, request.token
     if not 0 <= start < len(rows) <= 50 or not all(t and track_id(t)==t for t,*_ in rows):
         raise ValueError()
     event('queue.open',size=len(rows),start=start,request=token[:6])
     device()
     event('cable.detected')
-    player = xbmc.Player()
     playlist = xbmc.PlayList(xbmc.PLAYLIST_MUSIC)
     stream=Bridge(Stream,len(rows))
     uris=['spotify:track:'+row[0] for row in rows]
@@ -76,15 +69,14 @@ def play_page(request, window, monitor, notify=None):
     started=matched=playing=switching=paused=False
     actual=queued=boundary=idle=None
     repeat=activated=False
-    reply=PROP+'.response.'+token
     published=False
     def abort(msg):
         event('queue.abort',index=current,published=published)
         if not published:
-            window.setProperty(reply,msg)
+            request.reject(msg)
             return
-        if not window.getProperty(PROP):
-            playback_failure(window,msg)
+        if not request.cancel.is_set():
+            playback_failure(msg)
         stream.finish()
     try:
         # Keep the resolver pending until both the source and capture are ready.
@@ -96,41 +88,34 @@ def play_page(request, window, monitor, notify=None):
         resume=Resume(stream,link)
         back=ahead=[]
         skip=None
-        if not prepare_source(proc,stream,link,opened,watch,monitor,window,reply,abort):
+        if not prepare_source(proc,stream,link,opened,watch,monitor,request,abort):
             return
         authenticated=True
         event('source.ready',elapsed_ms=elapsed(opened))
         opened=time.monotonic()
         deadline=opened+25
-        heartbeat=poll_at=0
+        warned=False
         startup=True
         last_av=monitor.av_started
         stream.activate(stream.paths[start])
-        window.setProperty(PROP+'.routes',json.dumps([[r[0] for r in rows],stream.urls]))
-        window.setProperty(reply+'.sent','1')
         published=True
-        window.setProperty(reply,stream.urls[start])
+        request.publish(stream.urls)
         event('queue.resolved',index=start)
-        while not monitor.waitForAbort(.05):
+        while True:
+            watch.mark('monitor.wait')
+            if monitor.waitForAbort(.05):
+                break
             now=time.monotonic()
             watch.mark('service.poll')
-            # Do not touch the GUI window during PAPlayer initialisation.
+            if request.cancel.is_set():
+                event('queue.interrupted')
+                break
             if startup and monitor.av_started>=opened:
                 startup=False
                 event('player.av_ready',elapsed_ms=elapsed(opened))
-            if startup and now-opened>=8:
+            if startup and not warned and now-opened>=8:
+                warned=True
                 event('player.av_pending',elapsed_ms=elapsed(opened))
-                startup=False
-            if not startup and now>=poll_at:
-                poll_at=now+.2
-                if now>=heartbeat:
-                    watch.mark('window.heartbeat')
-                    window.setProperty(PROP+'.alive',str(time.time()))
-                    heartbeat=now+1
-                watch.mark('window.request')
-                if window.getProperty(PROP):
-                    event('queue.interrupted')
-                    break
             stopped=monitor.stopped_at
             if stopped>=opened and now-stopped>=.6 and not any(
                     p!=stream.active for p in tuple(stream.readers)):
@@ -149,10 +134,10 @@ def play_page(request, window, monitor, notify=None):
                 abort(error(code))
                 break
             url=''
-            if not startup and len(stream.readers)>1:
+            if not startup and len(stream.readers)>1 and not switching:
                 watch.mark('player.getPlayingFile')
                 try:
-                    url=player.getPlayingFile().split('|')[0] if player.isPlaying() else ''
+                    url=watch.call('player.file',player.getPlayingFile).split('|')[0] if watch.call('player.active',player.isPlaying) else ''
                 except RuntimeError:
                     pass
             index,origin=playback_index(stream,url,current,switching)
@@ -168,12 +153,12 @@ def play_page(request, window, monitor, notify=None):
                     break
                 continue
             last_seen=now
-            if not initialized and not startup:
-                initialized=True
-                extend_playlist(playlist,stream,index,rows,watch,audio_item)
             if monitor.av_started>last_av:
                 last_av=monitor.av_started
                 stream.av_start(index,last_av)
+            if not initialized and not startup:
+                initialized=True
+                watch.call('playlist.initialize',extend_playlist,playlist,stream,index,rows,watch,audio_item)
             if index!=current:
                 adopt=switching and actual==uris[index] and boundary is not None
                 event('player.transition',previous=current,index=index,buffered=adopt,origin=origin)
@@ -287,10 +272,9 @@ def play_page(request, window, monitor, notify=None):
                     repeat=False
                 event('source.start',index=index,elapsed_ms=elapsed(opened))
                 continue
-            if not matched or startup:
+            if not matched:
                 continue
-            watch.mark('player.pause')
-            state=xbmc.getCondVisibility('Player.Paused')
+            state=monitor.paused
             if state!=paused:
                 paused=state
                 resume.change(state,index,now)
@@ -298,6 +282,18 @@ def play_page(request, window, monitor, notify=None):
                 idle=None
             resume.tick(now)
             if paused or resume.pending:
+                continue
+            if startup:
+                # Missing AVStart must not strand the HTTP reader at a track boundary.
+                # EOF lets Kodi resolve its own queue without querying the UI.
+                if boundary is not None or (idle is not None and now-idle>.25):
+                    event('queue.eof_pending_av',index=index)
+                    if actual!=uris[index]:
+                        link.command('pause')
+                    boundary=None
+                    switching=True
+                    deadline=now+10
+                    stream.finish()
                 continue
             if not playing and now>deadline:
                 abort('Soloist did not start playback.')
@@ -308,11 +304,11 @@ def play_page(request, window, monitor, notify=None):
             watch.mark('playlist.next')
             # Kodi can move its cursor ahead of the actual HTTP handoff.
             # Retain the last confirmed neighbors until that handoff.
-            pos=playlist.getposition()
-            if (boundary is None and idle is None and 0<=pos<playlist.size()
-                    and slot_at(playlist,stream.urls,rows,pos) not in (-1,index)):
+            pos=watch.call('playlist.position',playlist.getposition)
+            if (boundary is None and idle is None and 0<=pos<watch.call("playlist.size",playlist.size)
+                    and watch.call("playlist.current",slot_at,playlist,stream.urls,rows,pos) not in (-1,index)):
                 continue
-            nxt=following(playlist,stream.urls,index,rows)
+            nxt=watch.call('playlist.following',following,playlist,stream.urls,index,rows)
             one=nxt==index
             if boundary is not None or (idle is not None and now-idle>.25):
                 if not stream.signal:
@@ -345,7 +341,7 @@ def play_page(request, window, monitor, notify=None):
                 link.command('set_repeat_track',enabled=one)
                 repeat=one
             if not one:
-                back,ahead=window_slots(playlist,stream.urls,rows,index)
+                back,ahead=watch.call('playlist.neighbors',window_slots,playlist,stream.urls,rows,index)
                 if ahead[:1]!=[nxt]:
                     ahead=[nxt] if nxt is not None and nxt>=0 else []
                 if ahead and uris[ahead[0]]==uris[index]:
@@ -366,6 +362,4 @@ def play_page(request, window, monitor, notify=None):
                 stop(proc)
             finally:
                 watch.close()
-                if published:
-                    window.clearProperty(PROP+'.routes')
                 event('queue.closed')

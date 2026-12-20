@@ -1,4 +1,3 @@
-import json
 from lionlog import event, failed
 import os
 import re
@@ -9,7 +8,6 @@ import xbmcaddon
 import xbmcvfs
 
 ROOT = xbmcvfs.translatePath(xbmcaddon.Addon('plugin.audio.lionstream').getAddonInfo('profile'))
-PROP = 'plugin.audio.lionstream.request'
 os.makedirs(ROOT, exist_ok=True)
 
 def read(name):
@@ -45,14 +43,16 @@ def protect(data, decrypt=False):
     finally:
         c.windll.kernel32.LocalFree(c.c_void_p(dst.data))
 
-BLOCKED=PROP+'.playback_failed'
+def blocked():
+    return read('playback.failed')==b'1'
 
-def playback_failure(window,msg):
-    """Stop the failing queue once, without waiting on the Kodi player thread."""
-    if window.getProperty(BLOCKED):
+def reset_failure():
+    save('playback.failed',b'0')
+
+def playback_failure(msg):
+    if blocked():
         return
-    window.setProperty(BLOCKED,'1')
-    window.clearProperty(PROP+'.routes')
+    save('playback.failed',b'1')
     event('playback.blocked')
     import xbmc
     import xbmcgui
@@ -131,16 +131,3 @@ def audio_item(path,row):
     return item
 
 
-def session_url(window,rows,index):
-    # A resolver can run while Kodi is waiting on the service thread.
-    # Return the already published endpoint without making a service request.
-    try:
-        ids,urls=json.loads(window.getProperty(PROP+'.routes') or 'null')
-        if ids!=[row[0] for row in rows] or len(ids)!=len(urls):
-            return ''
-        path=urls[index]
-        if re.fullmatch(r'http://127\.0\.0\.1:[0-9]+/[A-Za-z0-9_-]+\.(?:wav|bxa)',path):
-            return path
-    except (ValueError,TypeError,IndexError):
-        pass
-    return ''

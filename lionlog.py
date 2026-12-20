@@ -8,7 +8,7 @@ import xbmc
 import xbmcaddon
 import xbmcvfs
 
-VERSION='0.3.3'
+VERSION='0.3.4'
 BASE=xbmcvfs.translatePath(xbmcaddon.Addon('plugin.audio.lionstream').getAddonInfo('profile'))
 PATH=os.path.join(BASE,'lionstream.log')
 RUN=secrets.token_hex(3)
@@ -61,6 +61,16 @@ class Watch:
     def mark(self,phase):
         self.phase=phase
         self.tick=time.monotonic()
+    def call(self,phase,fn,*args):
+        self.mark(phase)
+        start=time.monotonic()
+        event('kodi.enter',phase=phase)
+        try:
+            return fn(*args)
+        finally:
+            self.mark('service.poll')
+            event('kodi.exit',phase=phase,elapsed_ms=elapsed(start))
+
     def run(self):
         next_report=0
         while not self.done.wait(.5):

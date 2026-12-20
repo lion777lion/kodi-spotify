@@ -2,13 +2,12 @@ from lionlog import event, failed, elapsed
 import os
 import sys
 import time
-import json
-import secrets
+from local_control import call, Unavailable
 from urllib.parse import parse_qsl, urlencode
 import xbmc
 import xbmcgui as gui
 import xbmcplugin as plugin
-from shared import BLOCKED,playback_failure,PROP,read,save,protect,launch,stop,error,track_id,container
+from shared import blocked,reset_failure,playback_failure,read,save,protect,launch,stop,error,track_id,container
 from spotify_api import login,session,Problem
 from catalog import fetch
 from metadata import apply,details,names
@@ -18,7 +17,6 @@ base = 'plugin://plugin.audio.lionstream/'
 args = dict(parse_qsl(sys.argv[2].lstrip('?')))
 action = args.pop('view','home')
 dialog = gui.Dialog()
-window = gui.Window(10000)
 title = 'Lion Stream'
 icons = dict(liked='DefaultMusicSongs.png',playlists='DefaultMusicPlaylists.png',
              artists='DefaultMusicArtists.png',albums='DefaultMusicAlbums.png',
@@ -45,6 +43,12 @@ def item(label,kind='',sub='',art=''):
 def folder(view,label,**params):
     plugin.addDirectoryItem(handle,url(view,**params),item(label,view),True)
 
+def cache(action,default,**data):
+    try:
+        return call(action,**data)
+    except Unavailable:
+        return default
+
 def directory():
     plugin.setProperty(handle,'Lion.ViewMode','tiles' if action=='home' else 'list')
     plugin.addSortMethod(handle,plugin.SORT_METHOD_UNSORTED,'%L','%h')
@@ -53,7 +57,7 @@ def directory():
             folder(view,label)
         return
     if action=='settings':
-        if window.getProperty(BLOCKED):
+        if blocked():
             plugin.addDirectoryItem(handle,url('reseterror'),item('Reset playback error','settings'),False)
         for v,label in controls:
             li=item(label,'settings',container().upper() if v=='format' else '')
@@ -73,7 +77,7 @@ def directory():
     if 'offset' in args:
         args['offset']=int(args['offset'])
     if action=='album':
-        args['album_info']=json.loads(window.getProperty(PROP+'.album.'+args.get('key','')) or '{}')
+        args['album_info']=cache('album',{},key=args.get('key',''))
     entries,nxt = fetch(action,**args)
     args.pop('album_info',None)
     if action=='made':
@@ -90,15 +94,13 @@ def directory():
     if tracks:
         event('directory.tracks',duration=sum(bool(t[3].get('duration')) for t in tracks),
               album=sum(bool(t[3].get('album')) for t in tracks),art=sum(bool(t[3].get('art')) for t in tracks))
-        slot = (int(window.getProperty(PROP+'.slot') or 0)+1)%32
-        window.setProperty(PROP+'.slot',str(slot))
-        window.setProperty(PROP+'.page.'+str(slot),json.dumps(tracks))
+    albums={tid:dict(name=name,release_date=str(meta['year'] or ''),artists=[dict(name=sub)],
+                     images=[dict(url=meta['art'])]) for kind,tid,name,sub,meta in entries if kind=='album'}
+    if tracks or albums:
+        slot=cache('store','',rows=tracks,albums=albums)
     for index,(kind,tid,name,sub,meta) in enumerate(entries):
         li = item(name,kind,sub,meta['art'])
         if kind=='album':
-            info=dict(name=name,release_date=str(meta['year'] or ''),artists=[dict(name=sub)],
-                      images=[dict(url=meta['art'])])
-            window.setProperty(PROP+'.album.'+tid,json.dumps(info))
             apply(li,(tid,name,sub,meta))
         if kind=='track':
             apply(li,tracks[index])
@@ -114,7 +116,7 @@ def directory():
 
 def control():
     if action=='reseterror':
-        window.clearProperty(BLOCKED)
+        reset_failure()
         event('playback.unblocked')
         dialog.notification(title,'Playback enabled. Select a track.',time=3000)
         xbmc.executebuiltin('Container.Refresh')
@@ -132,7 +134,7 @@ def control():
         dialog.ok(title,PATH)
         return
     if action=='stop':
-        window.setProperty(PROP,'stop')
+        call('stop')
         return
     if action=='web':
         client = dialog.input('Spotify Web API • Client ID',session().get('client','')).strip()
@@ -155,7 +157,7 @@ def control():
         from cable import device
         dialog.ok(title,device()[1]+' detected. Audio routing is checked during playback.')
         return
-    if window.getProperty(PROP+'.busy'):
+    if cache('busy',False):
         raise Problem('Stop playback first.')
     if action=='setup':
         exe=dialog.browseSingle(1,'Select the official soloist.exe','files','.exe')
@@ -192,7 +194,7 @@ def control():
 
 def report(message):
     if playable:
-        playback_failure(window,message)
+        playback_failure(message)
     else:
         dialog.ok(title,message)
 
@@ -213,7 +215,7 @@ def resolve():
         index,rows=0,[[tid,'Lion Stream','Spotify']]
     else:
         index=int(args['index'])
-        rows=json.loads(window.getProperty(PROP+'.page.'+args['slot']) or '[]')
+        rows=call('page',slot=args['slot'])
         if not 0<=index<len(rows) or rows[index][0]!=args['key']:
             event('resolve.cache_miss')
             if not track_id(args['key']):
@@ -226,31 +228,18 @@ def resolve():
             rows[index]=[rows[index][0],t['name'],names(t),details(t)]
         except (Problem,KeyError,ValueError):
             pass
-    if time.time()-float(window.getProperty(PROP+'.alive') or 0)>11:
-        raise Problem('The playback service is offline. Restart Kodi.')
-    from shared import session_url, audio_item
-    path=session_url(window,rows,index)
-    if path:
-        event('resolve.reuse',index=index)
-        return audio_item(path,rows[index])
-    token=secrets.token_hex(12)
-    reply=PROP+'.response.'+token
-    event('resolve.request',index=index,size=len(rows),request=token[:6])
-    window.setProperty(PROP,json.dumps([index,rows,token]))
-    monitor=xbmc.Monitor()
-    for _ in range(200):
-        path=window.getProperty(reply)
-        if path:
-            event('resolve.response',success=path.startswith('http://127.0.0.1:'),request=token[:6])
-            window.clearProperty(reply)
-            if path=='cancelled':
-                return None
-            if not path.startswith('http://127.0.0.1:'):
-                raise Problem(path)
-            return audio_item(path,rows[index])
-        if monitor.waitForAbort(.05):
-            return None
-    raise Problem('No response from the playback service.')
+    from shared import audio_item
+    event('resolve.request',index=index,size=len(rows))
+    answer=call('resolve',index=index,rows=rows)
+    if not answer:
+        return None
+    if 'error' in answer:
+        raise Problem(answer['error'])
+    path=answer['path']
+    if not path.startswith('http://127.0.0.1:') or not path.endswith(('.wav','.bxa')):
+        raise Problem('Invalid local stream address.')
+    event('resolve.reuse' if answer.get('reuse') else 'resolve.response',index=index)
+    return audio_item(path,rows[index])
 
 playable=action in ('play','start')
 listing=action not in dict(controls) and action!='reseterror' and not playable
@@ -261,7 +250,7 @@ views={'home','liked','playlists','artists','albums','made','recent','search','r
 event('ui.open',action=action if action in views else 'unknown',offset=int(args['offset']) if args.get('offset','').isdigit() and len(args['offset'])<10 else 0)
 try:
     if playable:
-        if window.getProperty(BLOCKED):
+        if blocked():
             event('resolve.suppressed')
         else:
             resolved=resolve()
@@ -269,7 +258,7 @@ try:
         success=directory() is not False
     else:
         control()
-except Problem as exc:
+except (Problem,Unavailable) as exc:
     failed('ui.problem',exc)
     report(str(exc))
 except LookupError as exc:
@@ -281,6 +270,8 @@ except Exception as exc:
 finally:
     event('ui.return',listing=listing,listed=success,resolved=resolved is not None,elapsed_ms=elapsed(started))
     if playable:
+        event("resolve.enter")
         plugin.setResolvedUrl(handle,resolved is not None,resolved if resolved is not None else gui.ListItem())
+        event("resolve.exit")
     elif handle>=0:
         plugin.endOfDirectory(handle,succeeded=success,cacheToDisc=False)
