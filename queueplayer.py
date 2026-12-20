@@ -4,7 +4,7 @@ from urllib.parse import urlsplit, parse_qs
 import time
 import xbmc
 from lionlog import Watch, event, elapsed
-from shared import PROP, track_id, launch, stop, error, audio_item
+from shared import playback_failure, PROP, track_id, launch, stop, error, audio_item
 from bridge import Bridge, Stream
 from session import Session
 from cable import device
@@ -84,10 +84,9 @@ def play_page(request, window, monitor, notify):
         if not published:
             window.setProperty(reply,msg)
             return
+        if not window.getProperty(PROP):
+            playback_failure(window,msg)
         stream.finish()
-        if current is not None and not window.getProperty(PROP):
-            xbmc.executebuiltin('PlayerControl(Stop)',False)
-        notify(msg)
     try:
         # Keep the resolver pending until both the source and capture are ready.
         # No Kodi URL, player command or playlist change on failed startup.
@@ -111,7 +110,7 @@ def play_page(request, window, monitor, notify):
                 window.setProperty(PROP+'.alive',str(time.time()))
                 heartbeat=now+1
             if window.getProperty(PROP):
-                abort('Playback cancelled.')
+                window.setProperty(reply,'cancelled')
                 return
             for _ in range(32):
                 if link.inbox.empty():

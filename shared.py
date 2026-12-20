@@ -46,38 +46,36 @@ def protect(data, decrypt=False):
     finally:
         c.windll.kernel32.LocalFree(c.c_void_p(dst.data))
 
-def diagnostics(pipe):
-    # Only emit fixed categories. Never persist raw output, paths or credentials.
-    reasons=((b'expired','expired'), (b'already running','already_running'),
-             (b'already in use','in_use'), (b'lock','lock'), (b'access denied','permission'),
-             (b'permission','permission'), (b'api key','key'), (b'auth','auth'),
-             (b'wasapi','wasapi'), (b'cache','cache'), (b'network','network'),
-             (b'connect','connection'), (b'panic','panic'), (b'error','error'))
-    seen=set()
+BLOCKED=PROP+'.playback_failed'
+
+def playback_failure(window,msg):
+    """Stop the failing queue once, without waiting on the Kodi player thread."""
+    if window.getProperty(BLOCKED):
+        return
+    window.setProperty(BLOCKED,'1')
+    window.clearProperty(PROP+'.routes')
+    event('playback.blocked')
+    import xbmc
+    import xbmcgui
     try:
-        with pipe:
-            while True:
-                line=pipe.readline(4096)
-                if not line:
-                    break
-                lower=line.lower()
-                reason=next((v for pattern,v in reasons if pattern in lower),'other')
-                if reason not in seen:
-                    event('soloist.stderr',category=reason)
-                    seen.add(reason)
-    except OSError as exc:
-        failed('soloist.diagnostic_error',exc)
+        xbmc.executebuiltin('PlayerControl(Stop)',False)
+    except Exception as exc:
+        failed('playback.stop_error',exc)
+    xbmcgui.Dialog().notification('Lion Stream',msg+' Settings > Reset playback error',time=6500)
 
 def launch(daemon=False):
     exe = read('exe').decode()
     key = protect(read('key.bin'), True).decode()
     args = [exe, '-n', 'Lion Kodi', '-k', key, '-D', os.path.join(ROOT,'data'),
             '-C', os.path.join(ROOT,'cache'), '-z', '512']
-    args += ['--ws','127.0.0.1:0','--initial-volume','100'] if daemon else ['--pair']
-    event('soloist.launch',mode='session' if daemon else 'pair',cache_mb=512)
-    proc=subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                            stderr=subprocess.PIPE, creationflags=0x08000000)
-    proc.drain=threading.Thread(target=diagnostics,args=(proc.stderr,),daemon=True)
+    args += ['--verbose','--ws','127.0.0.1:0','--initial-volume','100'] if daemon else ['--pair']
+    from diagnostics import diagnostics
+    event('soloist.launch',mode='session' if daemon else 'pair',cache_mb=512,
+          pid_file=os.path.isfile(os.path.join(ROOT,'data','soloist.pid')),
+          port_file=os.path.isfile(os.path.join(ROOT,'data','ws.port')))
+    proc=subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                            stderr=subprocess.STDOUT, creationflags=0x08000000)
+    proc.drain=threading.Thread(target=diagnostics,args=(proc.stdout,key),daemon=True)
     proc.drain.start()
     event('soloist.started',pid=proc.pid)
     return proc
@@ -106,7 +104,7 @@ def stop(proc):
 
 def error(code):
     return ('This Soloist build has expired. Update Soloist.' if code == 10 else
-            'Soloist exit code %s. Check the key, pairing and track availability.' % code)
+            'Soloist exited (code %s). See lionstream.log.' % code)
 
 def container():
     return 'caf' if read('format030')==b'caf' else 'wav'

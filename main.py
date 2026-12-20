@@ -8,7 +8,7 @@ from urllib.parse import parse_qsl, urlencode
 import xbmc
 import xbmcgui as gui
 import xbmcplugin as plugin
-from shared import PROP,read,save,protect,launch,stop,error,track_id,container
+from shared import BLOCKED,playback_failure,PROP,read,save,protect,launch,stop,error,track_id,container
 from spotify_api import login,session,Problem
 from catalog import fetch
 from metadata import apply,details,names
@@ -53,6 +53,8 @@ def directory():
             folder(view,label)
         return
     if action=='settings':
+        if window.getProperty(BLOCKED):
+            plugin.addDirectoryItem(handle,url('reseterror'),item('Reset playback error','settings'),False)
         for v,label in controls:
             li=item(label,'settings',container().upper() if v=='format' else '')
             if v=='play':
@@ -111,6 +113,12 @@ def directory():
         dialog.ok(title,'No saved Spotify playlists found.' if action=='made' else 'No available items.')
 
 def control():
+    if action=='reseterror':
+        window.clearProperty(BLOCKED)
+        event('playback.unblocked')
+        dialog.notification(title,'Playback enabled. Select a track.',time=3000)
+        xbmc.executebuiltin('Container.Refresh')
+        return
     if action=='format':
         choice=dialog.select('Audio stream format for the next session',
                              ['WAV (default)', 'CAF (experimental)'],
@@ -182,6 +190,12 @@ def control():
             progress.close()
         dialog.ok(title,'Pairing complete.' if code==0 else ('Pairing timed out.' if code is None else error(code)))
 
+def report(message):
+    if playable:
+        playback_failure(window,message)
+    else:
+        dialog.ok(title,message)
+
 def check_setup():
     if not read('key.bin') or not os.path.isfile(read('exe').decode()):
         raise Problem('Open Settings and configure Soloist first.')
@@ -229,6 +243,8 @@ def resolve():
         if path:
             event('resolve.response',success=path.startswith('http://127.0.0.1:'),request=token[:6])
             window.clearProperty(reply)
+            if path=='cancelled':
+                return None
             if not path.startswith('http://127.0.0.1:'):
                 raise Problem(path)
             return audio_item(path,rows[index])
@@ -237,7 +253,7 @@ def resolve():
     raise Problem('No response from the playback service.')
 
 playable=action in ('play','start')
-listing=action not in dict(controls) and not playable
+listing=action not in dict(controls) and action!='reseterror' and not playable
 success=False
 resolved=None
 started=time.monotonic()
@@ -245,20 +261,23 @@ views={'home','liked','playlists','artists','albums','made','recent','search','r
 event('ui.open',action=action if action in views else 'unknown',offset=int(args['offset']) if args.get('offset','').isdigit() and len(args['offset'])<10 else 0)
 try:
     if playable:
-        resolved=resolve()
+        if window.getProperty(BLOCKED):
+            event('resolve.suppressed')
+        else:
+            resolved=resolve()
     elif listing:
         success=directory() is not False
     else:
         control()
 except Problem as exc:
     failed('ui.problem',exc)
-    dialog.ok(title,str(exc))
+    report(str(exc))
 except LookupError as exc:
     failed('ui.lookup',exc)
-    dialog.ok(title,'CABLE Output was not found.' if action=='check' else 'Invalid response: '+type(exc).__name__)
+    report('CABLE Output was not found.' if action=='check' else 'Invalid response: '+type(exc).__name__)
 except Exception as exc:
     failed('ui.error',exc)
-    dialog.ok(title,'Operation failed (%s).'%type(exc).__name__)
+    report('Operation failed (%s).'%type(exc).__name__)
 finally:
     event('ui.return',listing=listing,listed=success,resolved=resolved is not None,elapsed_ms=elapsed(started))
     if playable:

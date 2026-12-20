@@ -4,7 +4,7 @@ import sys
 import time
 import xbmc
 import xbmcgui as gui
-from shared import PROP
+from shared import PROP, BLOCKED, playback_failure
 from queueplayer import play_page
 
 def notify(text):
@@ -42,6 +42,7 @@ if sys.platform=='win32':
     win.clearProperty(PROP)
     win.clearProperty(PROP+'.busy')
     win.clearProperty(PROP+'.routes')
+    win.clearProperty(BLOCKED)
     try:
         while not mon.waitForAbort(.15):
             win.setProperty(PROP+'.alive',str(time.time()))
@@ -58,6 +59,10 @@ if sys.platform=='win32':
             reply=''
             try:
                 reply=PROP+'.response.'+json.loads(request)[2]
+                if win.getProperty(BLOCKED):
+                    win.setProperty(reply,'Playback stopped.')
+                    event('service.suppressed')
+                    continue
                 play_page(request,win,mon,notify)
             except Exception as exc:
                 failed('service.failure',exc)
@@ -65,7 +70,7 @@ if sys.platform=='win32':
                 if reply and not win.getProperty(reply+'.sent'):
                     win.setProperty(reply,msg)
                 else:
-                    notify(msg)
+                    playback_failure(win,msg)
             finally:
                 if reply:
                     win.clearProperty(reply+'.sent')
