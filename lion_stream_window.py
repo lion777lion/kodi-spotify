@@ -21,7 +21,12 @@ class LionStreamWindow(xbmcgui.WindowXML):
         self.check_list = True
         self.rebound = False
         self.props = {}
-        self.render(self.bridge.snapshot())
+        state = self.bridge.snapshot()
+        active = self.getCurrentContainerId()
+        event("window.view", stage="before", container=active, target=50)
+        if active != 50:
+            xbmc.executebuiltin("Container.SetViewMode(50)")
+        self.render(state)
         if self.unsubscribe is None:
             self.unsubscribe = self.bridge.subscribe(self.render)
         self.setFocusId(602)
@@ -54,6 +59,13 @@ class LionStreamWindow(xbmcgui.WindowXML):
         rows = state["queue"]
         if not rows:
             return
+        if self.rows is None:
+            active = self.getCurrentContainerId()
+            # Allow the GUI to process the command before the first service snapshot.
+            if active != 50 and not state.get("revision"):
+                event("window.view", stage="pending", container=active, target=50)
+                return
+            event("window.view", stage="before_bind", container=active, target=50)
         if rows is self.rows or rows == self.rows:
             if not self.check_list or not state.get("revision"):
                 return
@@ -78,6 +90,7 @@ class LionStreamWindow(xbmcgui.WindowXML):
             self.clearList()
         self.addItems(items)
         self.rows = rows
+        self.check_list = True
         if not self.verify("append" if append else "bind",len(rows),len(items)):
             if self.getListSize()!=len(rows) and len(rows)<=100:
                 self.clearList()
@@ -94,13 +107,11 @@ class LionStreamWindow(xbmcgui.WindowXML):
     def verify(self,stage,expected,created):
         size=self.getListSize()
         active=getattr(self,'getCurrentContainerId',lambda:None)()
-        visible=None
-        if stage=='update':
-            count=xbmc.getInfoLabel('Container(50).NumItems')
-            if count.isdigit():visible=int(count)
+        count=xbmc.getInfoLabel('Container(50).NumItems')
+        visible=int(count) if count.isdigit() else None
         event('window.list',stage=stage,source=expected,created=created,
               size=size,container=active,visible=visible)
-        return size==expected and visible!=0
+        return size==expected and active==50 and visible in (None,expected)
 
     def onClick(self, controlId):
         if self.leaving:
