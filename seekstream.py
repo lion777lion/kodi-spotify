@@ -49,6 +49,7 @@ class SeekStream(Stream):
             self.send_header('Content-Range','bytes */%d'%length)
             self.end_headers()
             return False
+        self.request_start=self.pos
         event('http.range',start=self.pos,end=self.end,status=206 if value else 200)
         self.send_response(206 if value else 200)
         if value:
@@ -107,10 +108,10 @@ class SeekStream(Stream):
             self.pos,self.end=HEADER,float('inf')
         offset=self.pos-HEADER
         sock=self.connection
-        s.replace(path,sock)
+        s.attach(path,sock)
         deadline=time.monotonic()+12
         while path!=s.active:
-            if (s.done.is_set() or s.readers.get(path) is not sock or
+            if (s.done.is_set() or not s.listening(path,sock) or
                     self.disconnected() or time.monotonic()>deadline):
                 return
             # Kodi can request more than 7 buffers before the player changes URL.
@@ -118,14 +119,19 @@ class SeekStream(Stream):
             if self.pos>=self.end:
                 return
             s.done.wait(.05)
-        if s.done.is_set() or s.readers.get(path) is not sock:
+        if s.done.is_set() or not s.listening(path,sock):
             return
         event('http.ready',index=s.paths.index(path),reader=id(sock)%100000,offset=offset)
-        s.ready=path
+        with s.cv:
+            if s.active!=path or sock not in s.readers.get(path,()):
+                return
+            s.ready=path
         if length and s.finished==path and offset==0:
             s.restart=path
             s.finished=None
-        elif length and s.source==path and (offset or s.signal):
+        elif (length and s.source==path and self.pos>=HEADER and
+              self.headers.get('Range','').lower().startswith('bytes='+str(self.pos)+'-')
+              and self.end==length and self.pos==self.request_start):
             s.finished=None
             event('seek.request',ms=offset//BPM)
             s.seek(path,sock,offset//BPM)
@@ -138,7 +144,7 @@ class SeekStream(Stream):
                 return
             last,data=packet
             if data is None:
-                if time.monotonic()>gate:
+                if time.monotonic()>gate and not s.signal:
                     s.failure='No capture data'
                     return
                 continue
@@ -156,7 +162,7 @@ class SeekStream(Stream):
             self.send_block(data[skip:])
             skip=0
             if self.pos>=self.end:
-                if self.end==length and s.readers.get(path) is sock:
+                if self.end==length and s.primary.get(path) is sock:
                     event('http.eof',index=s.paths.index(path))
                     s.finished=path
                 return

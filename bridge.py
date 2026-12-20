@@ -42,6 +42,7 @@ class Bridge(ThreadingHTTPServer):
         self.cv=threading.Condition()
         self.clients=set()
         self.readers={}
+        self.primary={}
         self.frames=collections.deque(maxlen=12)
         self.sequence=0
         self.signal=False
@@ -82,30 +83,54 @@ class Bridge(ThreadingHTTPServer):
     def close_request(self,sock):
         with self.cv:
             self.clients.discard(sock)
-            for path,reader in tuple(self.readers.items()):
-                if reader is sock:
-                    self.readers.pop(path)
+            for path,group in tuple(self.readers.items()):
+                if sock not in group:
+                    continue
+                group.discard(sock)
+                if self.primary.get(path) is sock:
+                    if group:
+                        self.primary[path]=next(iter(group))
+                    else:
+                        self.primary.pop(path,None)
+                if not group:
+                    self.readers.pop(path,None)
+                    if self.ready==path:
+                        self.ready=None
             self.cv.notify_all()
         super().close_request(sock)
 
-    def replace(self,path,sock):
+    def listening(self,path,sock):
         with self.cv:
-            old=self.readers.get(path)
-            self.readers[path]=sock
+            return not self.done.is_set() and sock in self.readers.get(path,())
+
+    def attach(self,path,sock):
+        # A second GET may be a short Kodi probe, not a change of position.
+        # Each client consumes the same clocked PCM buffer with its own cursor.
+        with self.cv:
+            if self.done.is_set():
+                return
+            group=self.readers.setdefault(path,set())
+            group.add(sock)
+            self.primary.setdefault(path,sock)
+            count=len(group)
             self.cv.notify_all()
-        if old is not None and old is not sock:
-            event('http.replace',index=self.paths.index(path))
-            interrupt(old)
+        event('http.attach',index=self.paths.index(path),clients=count,reader=id(sock)%100000)
 
     def activate(self,path):
         with self.cv:
-            old=self.readers.pop(self.active,None) if self.active!=path else None
+            if self.active==path:
+                return
+            old=self.readers.pop(self.active,())
+            self.primary.pop(self.active,None)
+            if self.pending:
+                self.pending[3].set()
             self.pending=None
             self.active=path
             self.source=self.ready=self.finished=self.restart=None
             self.signal=self.paused=False
             self.cv.notify_all()
-        interrupt(old)
+        for sock in old:
+            interrupt(sock)
         event('bridge.active',index=self.paths.index(path) if path else -1)
 
     def record(self):
@@ -129,8 +154,8 @@ class Bridge(ThreadingHTTPServer):
     def next_block(self,path,sock,last):
         with self.cv:
             self.cv.wait_for(lambda:self.done.is_set() or self.sequence>last
-                             or self.readers.get(path) is not sock or self.active!=path,.2)
-            if self.done.is_set() or self.readers.get(path) is not sock or self.active!=path:
+                             or sock not in self.readers.get(path,()) or self.active!=path,.2)
+            if self.done.is_set() or sock not in self.readers.get(path,()) or self.active!=path:
                 return None
             if self.sequence<=last:
                 return last,None
@@ -139,10 +164,11 @@ class Bridge(ThreadingHTTPServer):
     def seek(self,path,sock,ms):
         event=threading.Event()
         with self.cv:
-            if self.active!=path or self.readers.get(path) is not sock:
+            if self.active!=path or sock not in self.readers.get(path,()):
                 return
             if self.pending:
                 self.pending[3].set()
+            self.primary[path]=sock
             self.pending=(path,sock,ms,event)
             self.cv.notify_all()
         # A slow controller cannot hold up an HTTP request indefinitely.
@@ -158,7 +184,7 @@ class Bridge(ThreadingHTTPServer):
                 continue
             path,sock,ms,event=job
             try:
-                if not self.done.is_set() and self.active==path and self.readers.get(path) is sock:
+                if not self.done.is_set() and self.active==path and self.listening(path,sock):
                     if not control('seek',ms) and self.active==path and not self.done.is_set():
                         self.warning='Soloist rejected the seek. Turn off Seekable playback if necessary.'
             finally:
@@ -173,6 +199,7 @@ class Bridge(ThreadingHTTPServer):
                 self.pending[3].set()
             self.pending=None
             self.readers.clear()
+            self.primary.clear()
             sockets=tuple(self.clients)
             self.cv.notify_all()
         for sock in sockets:

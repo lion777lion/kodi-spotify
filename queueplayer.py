@@ -36,6 +36,9 @@ def play_page(request, window, monitor, notify):
     current_pause=False
     proc = None
     current = None
+    opened=time.monotonic()
+    initial=True
+    first_reader=None
     def abort_audio(reason):
         event('queue.abort',reason=reason)
         if current is not None and not window.getProperty(PROP):
@@ -43,6 +46,9 @@ def play_page(request, window, monitor, notify):
             xbmc.executebuiltin('PlayerControl(Stop)',False)
     try:
         reply = PROP+'.response.'+token
+        # Only the URL from this resolve is eligible to start before OnAVStart.
+        # Other connections can be Kodi prefetches.
+        stream.activate(stream.paths[start])
         window.setProperty(reply+'.sent','1')
         window.setProperty(reply,stream.urls[start])
         event('queue.resolved',index=start)
@@ -59,11 +65,22 @@ def play_page(request, window, monitor, notify):
                 event('queue.interrupted')
                 break
             now = time.monotonic()
+            stopped=getattr(monitor,'stopped_at',0)
+            if isinstance(stopped,(int,float)) and stopped>=opened and now-stopped>=.15:
+                event('queue.stop_received',index=current,wait_ms=elapsed(stopped))
+                break
             if now-last_report>=5:
                 last_report=now
                 event('queue.pulse',index=current,blocks=stream.sequence,clients=len(stream.clients),readers=len(stream.readers),
                       ready=bool(stream.ready),signal=stream.signal,paused=stream.paused,process=proc is not None,
                       switching=switching,finished=bool(stream.finished))
+            if initial and proc is None and stream.ready==stream.paths[start] and stream.active in stream.readers:
+                if first_reader is None:
+                    first_reader=now
+                elif now-first_reader>=.15:
+                    event('source.early_start',index=start)
+                    watch.mark('source.launch')
+                    proc=begin(start)
             watch.mark('player.getPlayingFile')
             try:
                 url = player.getPlayingFile().split('|')[0] if player.isPlaying() else ''
@@ -71,6 +88,9 @@ def play_page(request, window, monitor, notify):
                 url = ''
             watch.mark('player.check')
             if url not in stream.urls:
+                if initial and proc is not None and stream.active not in stream.readers:
+                    event('source.startup_disconnected')
+                    break
                 if current is not None and not switching:
                     event('player.left',other=bool(url),signal=stream.signal)
                     stream.activate(None)
@@ -107,14 +127,16 @@ def play_page(request, window, monitor, notify):
                     event('playlist.preserved',size=size,position=pos)
             if index != current:
                 event('player.transition',previous=current,index=index,previous_signal=stream.signal,requested=switching)
-                stream.activate(stream.paths[index])
-                stop(proc)
-                proc = None
+                if not initial or index!=start:
+                    stream.activate(stream.paths[index])
+                    stop(proc)
+                    proc=None
+                initial=False
                 current = index
                 last_code=None
                 event('player.track',index=index,finite=stream.active in stream.sizes)
                 current_pause = False
-                deadline = now+25
+                deadline = now+(60 if proc is not None else 25)
                 end = None
                 switching = False
             if switching:

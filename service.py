@@ -12,10 +12,21 @@ def notify(text):
     gui.Dialog().notification('Lion Stream',text,time=6000)
 
 class Observer(xbmc.Monitor):
+    stopped_at=0.0
     def onNotification(self,sender,method,data):
         if method in ('Player.OnPlay','Player.OnAVStart','Player.OnAVChange','Player.OnPause',
                       'Player.OnResume','Player.OnSeek','Player.OnStop','Player.OnSpeedChanged',
                       'Playlist.OnClear','Playlist.OnAdd','Playlist.OnRemove') and win.getProperty(PROP+'.busy'):
+            if method=='Player.OnStop':
+                try:
+                    ended=json.loads(data).get('end',False)
+                except (ValueError,TypeError,AttributeError):
+                    ended=False
+                if not ended:
+                    self.stopped_at=time.monotonic()
+                event('kodi.stop',ended=bool(ended))
+            elif method in ('Player.OnPlay','Player.OnAVStart'):
+                self.stopped_at=0.0
             if method=='Playlist.OnAdd':
                 return
             event('kodi.notification',method=method)
