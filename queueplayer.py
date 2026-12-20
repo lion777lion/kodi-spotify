@@ -8,42 +8,7 @@ from shared import PROP, track_id, launch, stop, error, audio_item
 from bridge import Bridge
 from seekstream import SeekStream, BPM, HEADER
 from shared import duration, control
-from cable import device, capture, wav, BLOCK
-
-class QueueStream(SeekStream):
-    def do_GET(self):
-        if not self.do_HEAD():
-            return
-        s = self.server
-        self.connection.settimeout(3)
-        try:
-            if self.path in s.sizes:
-                self.serve_audio()
-                return
-            self.wfile.write(wav())
-            # Kodi can probe a URL before it becomes the current file.
-            while not s.done.is_set() and self.path != s.active:
-                self.wfile.write(bytes(BLOCK))
-                time.sleep(.05)
-            with s.lock:
-                if s.done.is_set() or self.path != s.active:
-                    return
-                blocks = capture(s.done)
-                try:
-                    for data in blocks:
-                        if self.path != s.active:
-                            return
-                        self.wfile.write(data)
-                        s.ready = self.path
-                        if not s.signal and any(abs(x)>32 for x in memoryview(data).cast('h')):
-                            s.signal = True
-                finally:
-                    blocks.close()
-        except (ConnectionError,TimeoutError):
-            pass
-        except Exception as exc:
-            if self.path == s.active:
-                s.failure = type(exc).__name__
+from cable import device
 
 def play_page(request, window, monitor, notify):
     start, rows, token = json.loads(request)
@@ -52,11 +17,8 @@ def play_page(request, window, monitor, notify):
     device()
     player = xbmc.Player()
     playlist = xbmc.PlayList(xbmc.PLAYLIST_MUSIC)
-    stream = Bridge(QueueStream,len(rows))
+    stream = Bridge(SeekStream,len(rows))
     stream.sizes = {path:HEADER+BPM*duration(row) for path,row in zip(stream.paths,rows) if duration(row)}
-    stream.readers = {}
-    stream.source = stream.finished = stream.restart = stream.warning = None
-    stream.paused = False
     current_pause = False
     def begin(i):
         if stream.active in stream.sizes:
@@ -87,9 +49,9 @@ def play_page(request, window, monitor, notify):
                 url = ''
             if url not in stream.urls:
                 if current is not None and not switching:
+                    stream.activate(None)
                     stop(proc)
                     proc = None
-                    stream.active = stream.source = None
                     current = None
                     deadline = now+2
                 if now > deadline:
@@ -112,14 +74,11 @@ def play_page(request, window, monitor, notify):
                     deadline = now+25
                     continue
             if index != current:
+                stream.activate(stream.paths[index])
                 stop(proc)
                 proc = None
                 current = index
-                stream.ready = None
-                stream.signal = False
-                stream.source = stream.finished = stream.restart = None
-                current_pause = stream.paused = False
-                stream.active = stream.paths[index]
+                current_pause = False
                 deadline = now+25
                 end = None
                 switching = False
@@ -208,12 +167,8 @@ def play_page(request, window, monitor, notify):
                 deadline = now+15
                 player.playnext()
     finally:
+        # Interrupt reads first. A Stop issued by Kodi must not be re-entered.
         try:
-            stop(proc)
-        finally:
-            try:
-                if not window.getProperty(PROP).startswith('[') and player.isPlaying() and player.getPlayingFile().split('|')[0] in stream.urls:
-                    player.stop()
-            except RuntimeError:
-                pass
             stream.close()
+        finally:
+            stop(proc)

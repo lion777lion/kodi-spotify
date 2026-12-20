@@ -9,7 +9,6 @@ import xbmcgui as gui
 import xbmcplugin as plugin
 from shared import PROP,read,save,protect,launch,stop,error,track_id
 from spotify_api import login,session,Problem
-from lion_rows import add_rows
 from catalog import fetch
 from metadata import apply,details,names
 
@@ -26,10 +25,9 @@ icons = dict(liked='DefaultMusicSongs.png',playlists='DefaultMusicPlaylists.png'
              made='DefaultMusicGenres.png',settings='DefaultAddonService.png',
              playlist='DefaultMusicPlaylists.png',artist='DefaultArtist.png',
              album='DefaultAlbumCover.png',track='DefaultAudio.png')
-home = [
-    [('liked','Liked Songs'),('playlists','Playlists'),('artists','Artists')],
-    [('albums','Albums'),('made','Made For You'),('recent','Recently Played')],
-    [('search','Search'),('settings','Settings')]]
+home = [('liked','Liked Songs'),('playlists','Playlists'),('artists','Artists'),
+        ('albums','Albums'),('made','Made For You'),('recent','Recently Played'),
+        ('search','Search'),('settings','Settings')]
 controls = [('web','Sign in to Spotify Web API'),('setup','Configure Soloist'),
             ('pair','Pair with Spotify Connect'),('check','Check VB-CABLE'),
             ('play','Play a track by link or URI'),('stop','Stop playback'),('seekmode','Seekable playback')]
@@ -47,16 +45,15 @@ def folder(view,label,**params):
     plugin.addDirectoryItem(handle,url(view,**params),item(label,view),True)
 
 def directory():
-    if action=='home':
-        rows = [('center',[(url(v),item(label,v),True) for v,label in group]) for group in home]
-        add_rows(handle,rows)
-        return
-    plugin.setProperty(handle,'Lion.ViewMode','list')
-    plugin.setProperty(handle,'Lion.Layout','')
+    plugin.setProperty(handle,'Lion.ViewMode','tiles' if action=='home' else 'list')
     plugin.addSortMethod(handle,plugin.SORT_METHOD_UNSORTED,'%L','%h')
+    if action=='home':
+        for view,label in home:
+            folder(view,label)
+        return
     if action=='settings':
         for v,label in controls:
-            state=('Off' if read('live')==b'1' else 'On') if v=='seekmode' else ''
+            state=('Off' if read('live')!=b'0' else 'On') if v=='seekmode' else ''
             li=item(label,'settings',state)
             if v=='play':
                 li.setProperty('IsPlayable','true')
@@ -112,7 +109,7 @@ def directory():
 
 def control():
     if action=='seekmode':
-        live = read('live')!=b'1'
+        live = read('live')==b'0'
         save('live',b'1' if live else b'0')
         dialog.ok(title,('Live stream' if live else 'Seekable playback')+' enabled for the next queue.')
         xbmc.executebuiltin('Container.Refresh')

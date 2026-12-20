@@ -54,8 +54,15 @@ def launch(track=None, control=False):
 
 def stop(proc):
     if proc and proc.poll() is None:
-        proc.terminate()
-        proc.wait(timeout=5)
+        try:
+            proc.terminate()
+            proc.wait(timeout=1)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait(timeout=1)
+        except OSError:
+            if proc.poll() is None:
+                raise
 
 def error(code):
     return ('This Soloist build has expired. Update Soloist.' if code == 10 else
@@ -75,7 +82,7 @@ def audio_item(path,row):
 
 def duration(row):
     ms = row[3].get('duration',0) if len(row)>3 else 0
-    return ms if 0 < ms < 22000000 and read('live')!=b'1' else 0
+    return ms if 0 < ms < 22000000 and read('live')==b'0' else 0
 
 def control(command, *args):
     try:

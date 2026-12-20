@@ -2,8 +2,9 @@
 import re
 import struct
 import time
-from cable import RATE, BLOCK, wav, capture
-from shared import control
+from cable import RATE, BLOCK, wav
+import select
+import socket
 from bridge import Stream
 
 BPM = RATE * 4 // 1000
@@ -56,67 +57,92 @@ class SeekStream(Stream):
         return True
 
     def send_block(self,data):
-        part=data[:self.end-self.pos]
+        part=data if self.end==float('inf') else data[:self.end-self.pos]
         self.wfile.write(part)
         self.pos+=len(part)
+
+    def do_GET(self):
+        try:
+            if not self.do_HEAD():
+                return
+            self.connection.settimeout(1.0)
+            self.serve_audio()
+        except (OSError,ConnectionError,TimeoutError):
+            # Kodi routinely disconnects a reader during seek, skip or Stop.
+            return
+        except Exception as exc:
+            if self.path==self.server.active and not self.server.done.is_set():
+                self.server.failure=type(exc).__name__
+
+    def disconnected(self):
+        if select.select([self.connection],[],[],0)[0]:
+            return not self.connection.recv(1,socket.MSG_PEEK)
+        return False
 
     def serve_audio(self):
         s=self.server
         path=self.path
-        length=s.sizes[path]
-        if self.pos<HEADER:
-            self.send_block(header(length)[self.pos:])
-        if self.pos>=self.end:
-            return
-        # A player may look for trailing tags before it starts playback.
-        if (path!=s.active or not s.signal) and self.pos>HEADER and self.end-self.pos<=131072:
-            self.send_block(bytes(self.end-self.pos))
-            return
+        length=s.sizes.get(path)
+        if length:
+            if self.pos<HEADER:
+                self.send_block(header(length)[self.pos:])
+            if self.pos>=self.end:
+                return
+            if (path!=s.active or not s.signal) and self.pos>HEADER and self.end-self.pos<=131072:
+                self.send_block(bytes(self.end-self.pos))
+                return
+        else:
+            self.wfile.write(wav())
+            self.pos,self.end=HEADER,float('inf')
         offset=self.pos-HEADER
-        reader=object()
-        s.readers[path]=reader
-        def valid():
-            return not s.done.is_set() and s.readers.get(path) is reader
-        while valid() and path!=s.active and self.pos<self.end:
-            # Avoid filling the next track with silence during Kodi prefetch.
+        sock=self.connection
+        s.replace(path,sock)
+        deadline=time.monotonic()+12
+        while path!=s.active:
+            if (s.done.is_set() or s.readers.get(path) is not sock or
+                    self.disconnected() or time.monotonic()>deadline):
+                return
+            # A decoder can require audio before Kodi reports the playing URL.
             if s.active is None or self.pos<HEADER+7*BLOCK:
                 self.send_block(bytes(BLOCK))
-            time.sleep(.05)
-        if not valid() or self.pos>=self.end:
+                if self.pos>=self.end:
+                    return
+            s.done.wait(.05)
+        if s.done.is_set() or s.readers.get(path) is not sock:
             return
-        with s.lock:
-            if not valid() or path!=s.active:
+        s.ready=path
+        if length and s.finished==path and offset==0:
+            s.restart=path
+            s.finished=None
+        elif length and s.source==path and (offset or s.signal):
+            s.finished=None
+            s.seek(path,sock,offset//BPM)
+        last=s.sequence
+        skip=offset%4
+        gate=time.monotonic()+1.2
+        while not s.done.is_set():
+            packet=s.next_block(path,sock,last)
+            if packet is None or self.disconnected():
                 return
-            s.ready=path
-            if s.finished==path and offset==0:
-                s.restart=path
-                s.finished=None
-            elif s.source==path and (offset or s.signal):
-                # Translate Kodi's PCM byte position into the Soloist time base.
-                s.finished=None
-                if not control('seek',offset//BPM):
-                    s.warning='Soloist rejected the seek. Check the Soloist version or turn off Seekable playback.'
-                else:
-                    time.sleep(.12)
-            blocks=capture(s.done)
-            gate=time.monotonic()+8
-            skip=offset%4
-            try:
-                for data in blocks:
-                    if not valid() or path!=s.active:
-                        return
-                    if s.paused:
-                        continue
-                    if not s.signal:
-                        if any(abs(x)>32 for x in memoryview(data).cast('h')):
-                            s.signal=True
-                        elif time.monotonic()<gate:
-                            continue
-                    self.send_block(data[skip:])
-                    skip=0
-                    if self.pos>=self.end:
-                        if self.end==length:
-                            s.finished=path
-                        return
-            finally:
-                blocks.close()
+            last,data=packet
+            if data is None:
+                if time.monotonic()>gate:
+                    s.failure='No capture data'
+                    return
+                continue
+            if s.paused:
+                # A paused decoder may still need a small read to finish a seek.
+                if self.pos-HEADER-offset>=BLOCK*4:
+                    continue
+                data=bytes(len(data))
+            if not s.signal:
+                if any(abs(x)>32 for x in memoryview(data).cast('h')):
+                    s.signal=True
+                elif length and not s.paused and time.monotonic()<gate:
+                    continue
+            self.send_block(data[skip:])
+            skip=0
+            if self.pos>=self.end:
+                if self.end==length and s.readers.get(path) is sock:
+                    s.finished=path
+                return
