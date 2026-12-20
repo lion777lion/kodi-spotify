@@ -64,7 +64,9 @@ class Soloist:
 
 
 def launch(daemon=False):
-    exe = read('exe').decode()
+    from win_runtime import executable,EXE,provision
+    path=executable()
+    exe=str(path)
     if daemon:
         from instance import existing
         proc = existing(exe, read)
@@ -72,8 +74,14 @@ def launch(daemon=False):
             proc.close()
             raise RuntimeError('Soloist is already running for this profile. Close it and retry.')
     key = protect(read('key.bin'), True).decode()
-    args = [exe, '-n', 'Lion Kodi', '-k', key, '-D', os.path.join(ROOT,'data'),
+    args = [exe, '-n', 'Lion Kodi', '-D', os.path.join(ROOT,'data'),
             '-C', os.path.join(ROOT,'cache'), '-z', str(cache_size())]
+    if path == EXE:
+        if read('native_key')!=b'1':
+            provision(key)
+    else:
+        # Keep the 0.4.6 invocation for older, independently installed receivers.
+        args.extend(['-k',key])
     endpoint=setting('direct_endpoint').strip()
     if daemon and endpoint:
         args.extend(['--audio-device',endpoint])

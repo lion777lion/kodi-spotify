@@ -1,5 +1,8 @@
 """Own the local Soloist session independently of the modal skin window."""
 import sys
+import struct
+import threading
+from win_runtime import maintenance
 import time
 import xbmc
 import xbmcgui
@@ -25,8 +28,22 @@ def run():
     control=server.control
     loader=Loader(control,notice)
     player=None
+    class KodiPlayback(xbmc.Player):
+        def onPlayBackStarted(self):
+            control.stop()
+    kodi=KodiPlayback()
+    update=None
+    next_check=time.monotonic()+15
     try:
         while not monitor.waitForAbort(.05):
+            if control.room and kodi.isPlaying():
+                control.stop()
+            if (not control.room and not control.pending and not player and
+                    time.monotonic()>=next_check and not kodi.isPlaying()):
+                next_check=time.monotonic()+86400
+                if update is None or not update.is_alive():
+                    update=threading.Thread(target=maintenance,args=(monitor,),daemon=True)
+                    update.start()
             loader.tick()
             with control.lock:
                 now=time.monotonic()
@@ -74,8 +91,9 @@ def run():
         finally:
             loader.stopped=True
             server.close()
+            if update:update.join(1)
             event('service.exit')
 
 
-if sys.platform=='win32':
+if sys.platform=='win32' and struct.calcsize('P')==8:
     run()

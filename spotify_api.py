@@ -1,4 +1,6 @@
 from lionlog import event, failed, elapsed
+import tempfile
+from pathlib import Path
 import base64
 import hashlib
 import json
@@ -16,7 +18,8 @@ CALLBACK = 'http://127.0.0.1:43821/callback'
 SCOPE = 'user-library-read playlist-read-private playlist-read-collaborative user-follow-read user-read-recently-played'
 PAGE = 50
 AUTH = 'https://accounts.spotify.com/'
-LOGIN = 'Open Settings and select Sign in to Spotify Web API.'
+LOGIN = 'Open Settings > Authorization.'
+AUTH_DIR=Path.home()/'Downloads'/'LionStream'
 
 class Problem(Exception):
     pass
@@ -80,6 +83,67 @@ def login(client, cancel, launch_browser=None):
     exchange(client, grant_type='authorization_code',code=server.result,
              code_verifier=verifier, redirect_uri=CALLBACK)
     return True
+
+def publish_request(path, obj):
+    payload = json.dumps(obj).encode('utf-8')
+    stage = 'prepare folder'
+    event('oauth.request.start',path=str(path))
+    try:
+        path.parent.mkdir(exist_ok=True)
+        stage = 'write'
+        with tempfile.NamedTemporaryFile(dir=path.parent, prefix='.lionstream-', delete=False) as out:
+            out.write(payload)
+            out.flush()
+            os.fsync(out.fileno())
+        stage = 'publish'
+        os.replace(out.name,path)
+        stage = 'verify'
+        size = path.stat().st_size
+        if not path.is_file() or size != len(payload) or path.read_bytes() != payload:
+            event('oauth.request.failed',stage='verify',path=str(path),size=size,verified=False)
+            raise Problem('Request file verification failed.[CR]'+str(path))
+    except OSError as exc:
+        event('oauth.request.failed',stage=stage.replace(' ','_'),path=str(path),
+              errno=exc.errno,verified=False)
+        raise Problem('Cannot %s: %s[CR]%s (errno %s)' %
+                      (stage,path,exc.strerror or type(exc).__name__,exc.errno)) from None
+    event('oauth.request.ready',path=str(path),size=size,verified=True)
+
+
+def file_login(client, cancel, ready=None):
+    if not re.fullmatch('[a-zA-Z0-9]{32}',client):
+        raise Problem('Enter the 32-character Client ID of your Spotify app.')
+    verifier = secrets.token_urlsafe(64)
+    challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).decode().rstrip('=')
+    state = secrets.token_urlsafe(32)
+    request_file = AUTH_DIR / 'spotify-request.json'
+    response = AUTH_DIR / 'spotify-response.json'
+    obj = dict(client_id=client, state=state, code_challenge=challenge)
+    publish_request(request_file,obj)
+    if ready:
+        ready(request_file)
+    start = time.monotonic()
+    import xbmc
+    while time.monotonic()-start < 900:
+        if cancel(int((time.monotonic()-start)/9)):
+            event('oauth.wait.cancelled')
+            return False
+        xbmc.sleep(500)
+        try:
+            if not response.is_file() or response.stat().st_size>32768:
+                continue
+            data=json.loads(response.read_text(encoding='utf-8-sig'))
+        except (OSError,ValueError):
+            continue
+        if not isinstance(data,dict) or data.get('state') != state:
+            continue
+        code=data.get('code')
+        if not isinstance(code,str) or not code:
+            raise Problem('Invalid sign-in response. Start sign-in again.')
+        exchange(client,grant_type='authorization_code',code=code,
+                 code_verifier=verifier,redirect_uri=CALLBACK)
+        return True
+    raise Problem('Sign-in timed out. Create a fresh request and repeat.')
 
 def request(req):
     endpoint=re.sub(r'/[A-Za-z0-9]{22}(?=/|$)','/id',urlsplit(req.full_url).path)
