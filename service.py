@@ -1,3 +1,4 @@
+from lionlog import event, failed, elapsed
 import json
 import sys
 import time
@@ -7,11 +8,22 @@ from shared import PROP
 from queueplayer import play_page
 
 def notify(text):
+    event('service.notification',kind='timeout' if 'did not' in text else 'playback')
     gui.Dialog().notification('Lion Stream',text,time=6000)
 
+class Observer(xbmc.Monitor):
+    def onNotification(self,sender,method,data):
+        if method in ('Player.OnPlay','Player.OnAVStart','Player.OnAVChange','Player.OnPause',
+                      'Player.OnResume','Player.OnSeek','Player.OnStop','Player.OnSpeedChanged',
+                      'Playlist.OnClear','Playlist.OnAdd','Playlist.OnRemove') and win.getProperty(PROP+'.busy'):
+            if method=='Playlist.OnAdd':
+                return
+            event('kodi.notification',method=method)
+
 if sys.platform=='win32':
+    event('service.start',python=sys.version_info.minor)
     win=gui.Window(10000)
-    mon=xbmc.Monitor()
+    mon=Observer()
     win.clearProperty(PROP)
     win.clearProperty(PROP+'.busy')
     try:
@@ -20,6 +32,7 @@ if sys.platform=='win32':
             request=win.getProperty(PROP)
             if not request:
                 continue
+            event('service.request',kind='queue' if request.startswith('[') else 'stop')
             win.clearProperty(PROP)
             if not request.startswith('['):
                 continue
@@ -29,6 +42,7 @@ if sys.platform=='win32':
                 reply=PROP+'.response.'+json.loads(request)[2]
                 play_page(request,win,mon,notify)
             except Exception as exc:
+                failed('service.failure',exc)
                 msg='CABLE Output was not found.' if isinstance(exc,LookupError) else 'Playback failed (%s).'%type(exc).__name__
                 if reply and not win.getProperty(reply+'.sent'):
                     win.setProperty(reply,msg)
@@ -38,5 +52,7 @@ if sys.platform=='win32':
                 if reply:
                     win.clearProperty(reply+'.sent')
                 win.clearProperty(PROP+'.busy')
+                event('service.idle')
     finally:
         win.clearProperty(PROP+'.alive')
+        event('service.exit')

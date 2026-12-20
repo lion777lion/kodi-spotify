@@ -1,3 +1,4 @@
+from lionlog import event, failed, elapsed
 """One WinMM capture per queue. No socket or process I/O under the state lock."""
 import collections
 import secrets
@@ -52,6 +53,7 @@ class Bridge(ThreadingHTTPServer):
         self.paths=['/'+secrets.token_urlsafe(24)+'.wav' for _ in range(count)]
         super().__init__(('127.0.0.1',0),handler)
         self.urls=['http://127.0.0.1:%s%s'%(self.server_port,p) for p in self.paths]
+        event('bridge.start',tracks=count)
         self.workers=[]
         for target in (self.serve,self.record,self.commands):
             t=threading.Thread(target=target,daemon=True)
@@ -64,6 +66,7 @@ class Bridge(ThreadingHTTPServer):
 
     def handle_error(self,request,client_address):
         if not self.done.is_set():
+            event('http.error')
             self.warning='Local audio connection closed unexpectedly.'
 
     def get_request(self):
@@ -90,7 +93,8 @@ class Bridge(ThreadingHTTPServer):
             old=self.readers.get(path)
             self.readers[path]=sock
             self.cv.notify_all()
-        if old is not sock:
+        if old is not None and old is not sock:
+            event('http.replace',index=self.paths.index(path))
             interrupt(old)
 
     def activate(self,path):
@@ -102,10 +106,14 @@ class Bridge(ThreadingHTTPServer):
             self.signal=self.paused=False
             self.cv.notify_all()
         interrupt(old)
+        event('bridge.active',index=self.paths.index(path) if path else -1)
 
     def record(self):
         try:
+            event('capture.open',rate=48000,channels=2)
             for data in capture(self.done):
+                if not self.sequence:
+                    event('capture.first',size=len(data))
                 if self.done.is_set():
                     break
                 with self.cv:
@@ -113,7 +121,10 @@ class Bridge(ThreadingHTTPServer):
                     self.frames.append((self.sequence,data))
                     self.cv.notify_all()
         except Exception as exc:
+            failed('capture.failure',exc)
             self.failure=type(exc).__name__
+        finally:
+            event('capture.closed',blocks=self.sequence)
 
     def next_block(self,path,sock,last):
         with self.cv:
@@ -154,6 +165,8 @@ class Bridge(ThreadingHTTPServer):
                 event.set()
 
     def close(self):
+        start=time.monotonic()
+        event('bridge.close',clients=len(self.clients),readers=len(self.readers))
         self.done.set()
         with self.cv:
             if self.pending:
@@ -168,3 +181,4 @@ class Bridge(ThreadingHTTPServer):
         for worker in self.workers:
             worker.join(max(0,deadline-time.monotonic()))
         self.server_close()
+        event('bridge.closed',alive=sum(w.is_alive() for w in self.workers),elapsed_ms=elapsed(start))

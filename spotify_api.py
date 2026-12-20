@@ -1,3 +1,4 @@
+from lionlog import event, failed, elapsed
 import base64
 import hashlib
 import json
@@ -75,25 +76,34 @@ def login(client, cancel, launch_browser=None):
             server.handle_request()
         if not server.result:
             raise Problem('Library access was denied.')
+    event('oauth.callback.accepted')
     exchange(client, grant_type='authorization_code',code=server.result,
              code_verifier=verifier, redirect_uri=CALLBACK)
     return True
 
 def request(req):
+    endpoint=re.sub(r'/[A-Za-z0-9]{22}(?=/|$)','/id',urlsplit(req.full_url).path)
+    started=time.monotonic()
+    event('api.request',method=req.get_method(),endpoint=endpoint)
     try:
         with urlopen(req, timeout=15) as response:
-            return json.load(response)
+            obj=json.load(response)
+            event('api.response',status=response.status,elapsed_ms=elapsed(started))
+            return obj
     except HTTPError as exc:
+        event('api.rejected',status=exc.code,elapsed_ms=elapsed(started))
         if exc.code == 429:
             delay = exc.headers.get('Retry-After','')
             raise Problem('Spotify rate limit. '+('Try again in '+delay+' seconds.' if delay.isdigit() else 'Try again later.'))
         if exc.code == 403:
             raise Problem('Spotify denied access (403). Check account permissions and sign in again under Settings.')
         raise
-    except (OSError,URLError,ValueError):
+    except (OSError,URLError,ValueError) as exc:
+        failed('api.failure',exc)
         raise Problem('No response from Spotify. Check the network and Windows certificates.')
 
 def exchange(client, **fields):
+    event('oauth.exchange',grant=fields.get('grant_type'))
     req = Request(AUTH+'api/token',data=urlencode(dict(fields,client_id=client)).encode())
     try:
         result = request(req)

@@ -1,3 +1,4 @@
+from lionlog import event, failed, elapsed
 """Finite PCM response for Kodi. Audio stays live and is never written to disk."""
 import re
 import struct
@@ -34,17 +35,21 @@ def header(length):
 
 class SeekStream(Stream):
     def do_HEAD(self):
+        index=self.server.paths.index(self.path) if self.path in self.server.paths else -1
         length=self.server.sizes.get(self.path)
+        event('http.open',method=self.command,index=index,reader=id(self.connection)%100000,finite=bool(length))
         if not length:
             return super().do_HEAD()
         value=self.headers.get('Range')
         try:
             self.pos,self.end=bounds(value,length)
         except ValueError:
+            event('http.invalid_range')
             self.send_response(416)
             self.send_header('Content-Range','bytes */%d'%length)
             self.end_headers()
             return False
+        event('http.range',start=self.pos,end=self.end,status=206 if value else 200)
         self.send_response(206 if value else 200)
         if value:
             self.send_header('Content-Range','bytes %d-%d/%d'%(self.pos,self.end-1,length))
@@ -62,17 +67,23 @@ class SeekStream(Stream):
         self.pos+=len(part)
 
     def do_GET(self):
+        started=time.monotonic()
         try:
             if not self.do_HEAD():
                 return
             self.connection.settimeout(1.0)
             self.serve_audio()
-        except (OSError,ConnectionError,TimeoutError):
+        except (OSError,ConnectionError,TimeoutError) as exc:
+            failed('http.disconnect',exc)
             # Kodi routinely disconnects a reader during seek, skip or Stop.
             return
         except Exception as exc:
+            failed('http.failure',exc)
             if self.path==self.server.active and not self.server.done.is_set():
                 self.server.failure=type(exc).__name__
+
+        finally:
+            event('http.end',reader=id(self.connection)%100000,pos=getattr(self,'pos',0),elapsed_ms=elapsed(started))
 
     def disconnected(self):
         if select.select([self.connection],[],[],0)[0]:
@@ -102,20 +113,21 @@ class SeekStream(Stream):
             if (s.done.is_set() or s.readers.get(path) is not sock or
                     self.disconnected() or time.monotonic()>deadline):
                 return
-            # A decoder can require audio before Kodi reports the playing URL.
-            if s.active is None or self.pos<HEADER+7*BLOCK:
-                self.send_block(bytes(BLOCK))
-                if self.pos>=self.end:
-                    return
+            # Kodi can request more than 7 buffers before the player changes URL.
+            self.send_block(bytes(BLOCK))
+            if self.pos>=self.end:
+                return
             s.done.wait(.05)
         if s.done.is_set() or s.readers.get(path) is not sock:
             return
+        event('http.ready',index=s.paths.index(path),reader=id(sock)%100000,offset=offset)
         s.ready=path
         if length and s.finished==path and offset==0:
             s.restart=path
             s.finished=None
         elif length and s.source==path and (offset or s.signal):
             s.finished=None
+            event('seek.request',ms=offset//BPM)
             s.seek(path,sock,offset//BPM)
         last=s.sequence
         skip=offset%4
@@ -138,11 +150,13 @@ class SeekStream(Stream):
             if not s.signal:
                 if any(abs(x)>32 for x in memoryview(data).cast('h')):
                     s.signal=True
+                    event('capture.signal',index=s.paths.index(path))
                 elif length and not s.paused and time.monotonic()<gate:
                     continue
             self.send_block(data[skip:])
             skip=0
             if self.pos>=self.end:
                 if self.end==length and s.readers.get(path) is sock:
+                    event('http.eof',index=s.paths.index(path))
                     s.finished=path
                 return

@@ -1,3 +1,5 @@
+from lionlog import event, failed, elapsed
+import time
 import os
 import re
 import ctypes as c
@@ -21,6 +23,7 @@ def save(name, value):
     with open(path + '.tmp', 'wb') as f:
         f.write(value)
     os.replace(path + '.tmp', path)
+    event('profile.saved',field=name)
 
 def track_id(value):
     m = re.fullmatch(r'(?:(?:https://open\.spotify\.com/(?:intl-[\w-]+/)?track/)|spotify:track:)?([a-zA-Z0-9]{22})(?:\?[^\s]*)?', value.strip())
@@ -49,20 +52,28 @@ def launch(track=None, control=False):
     if track and control:
         args += ['--ws','127.0.0.1:0']
     args += ['--single-track', 'spotify:track:' + track] if track else ['--pair']
-    return subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+    event('soloist.launch',mode='track' if track else 'pair',ws=control)
+    proc=subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                             stderr=subprocess.DEVNULL, creationflags=0x08000000)
+    event('soloist.started',pid=proc.pid)
+    return proc
 
 def stop(proc):
     if proc and proc.poll() is None:
         try:
+            event('soloist.terminate',pid=getattr(proc,'pid',None))
             proc.terminate()
             proc.wait(timeout=1)
         except subprocess.TimeoutExpired:
+            event('soloist.kill')
             proc.kill()
             proc.wait(timeout=1)
-        except OSError:
+        except OSError as exc:
+            failed('soloist.stop.error',exc)
             if proc.poll() is None:
                 raise
+        finally:
+            event('soloist.stopped',code=proc.poll())
 
 def error(code):
     return ('This Soloist build has expired. Update Soloist.' if code == 10 else
@@ -85,11 +96,15 @@ def duration(row):
     return ms if 0 < ms < 22000000 and read('live')==b'0' else 0
 
 def control(command, *args):
+    started=time.monotonic()
+    event('soloist.command',cmd=command,ms=args[0] if command=='seek' else None)
     try:
         result=subprocess.run([read('exe').decode(),'ctl','-D',os.path.join(ROOT,'data'),
                                command,*map(str,args)],stdin=subprocess.DEVNULL,
                               stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,
                               timeout=3,creationflags=0x08000000)
+        event('soloist.result',cmd=command,code=result.returncode,elapsed_ms=elapsed(started))
         return result.returncode==0
-    except (OSError,subprocess.TimeoutExpired):
+    except (OSError,subprocess.TimeoutExpired) as exc:
+        failed('soloist.command.error',exc)
         return False

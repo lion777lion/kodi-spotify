@@ -1,3 +1,4 @@
+from lionlog import event, failed, elapsed
 import os
 import sys
 import time
@@ -30,7 +31,7 @@ home = [('liked','Liked Songs'),('playlists','Playlists'),('artists','Artists'),
         ('search','Search'),('settings','Settings')]
 controls = [('web','Sign in to Spotify Web API'),('setup','Configure Soloist'),
             ('pair','Pair with Spotify Connect'),('check','Check VB-CABLE'),
-            ('play','Play a track by link or URI'),('stop','Stop playback'),('seekmode','Seekable playback')]
+            ('play','Play a track by link or URI'),('stop','Stop playback'),('seekmode','Seekable playback'),('logpath','Show log location')]
 
 def url(view,**kwargs):
     return base+'?'+urlencode(dict(view=view,**kwargs))
@@ -81,10 +82,13 @@ def directory():
                 break
             args.update(nxt)
             entries,nxt=fetch(action,**args)
+    event('directory.items',count=len(entries),more=bool(nxt))
     if entries:
         plugin.setContent(handle,{'track':'songs','album':'albums','artist':'artists'}.get(entries[0][0],'files'))
     tracks = [(tid,name,sub,meta) for kind,tid,name,sub,meta in entries if kind=='track']
     if tracks:
+        event('directory.tracks',duration=sum(bool(t[3].get('duration')) for t in tracks),
+              album=sum(bool(t[3].get('album')) for t in tracks),art=sum(bool(t[3].get('art')) for t in tracks))
         slot = (int(window.getProperty(PROP+'.slot') or 0)+1)%32
         window.setProperty(PROP+'.slot',str(slot))
         window.setProperty(PROP+'.page.'+str(slot),json.dumps(tracks))
@@ -108,8 +112,13 @@ def directory():
         dialog.ok(title,'No saved Spotify playlists found.' if action=='made' else 'No available items.')
 
 def control():
+    if action=='logpath':
+        from lionlog import PATH
+        dialog.ok(title,PATH)
+        return
     if action=='seekmode':
         live = read('live')==b'0'
+        event('mode.changed',seekable=not live)
         save('live',b'1' if live else b'0')
         dialog.ok(title,('Live stream' if live else 'Seekable playback')+' enabled for the next queue.')
         xbmc.executebuiltin('Container.Refresh')
@@ -192,6 +201,7 @@ def resolve():
         index=int(args['index'])
         rows=json.loads(window.getProperty(PROP+'.page.'+args['slot']) or '[]')
         if not 0<=index<len(rows) or rows[index][0]!=args['key']:
+            event('resolve.cache_miss')
             if not track_id(args['key']):
                 raise Problem('Reopen this list to refresh its contents.')
             index,rows=0,[[args['key'],'Lion Stream','Spotify']]
@@ -206,11 +216,13 @@ def resolve():
         raise Problem('The playback service is offline. Restart Kodi.')
     token=secrets.token_hex(12)
     reply=PROP+'.response.'+token
+    event('resolve.request',index=index,size=len(rows),request=token[:6])
     window.setProperty(PROP,json.dumps([index,rows,token]))
     monitor=xbmc.Monitor()
     for _ in range(200):
         path=window.getProperty(reply)
         if path:
+            event('resolve.response',success=path.startswith('http://127.0.0.1:'),request=token[:6])
             window.clearProperty(reply)
             if not path.startswith('http://127.0.0.1:'):
                 raise Problem(path)
@@ -224,6 +236,9 @@ playable=action in ('play','start')
 listing=action not in dict(controls) and not playable
 success=False
 resolved=None
+started=time.monotonic()
+views={'home','liked','playlists','artists','albums','made','recent','search','results','artist','album','playlist','start','settings'}|set(dict(controls))
+event('ui.open',action=action if action in views else 'unknown',offset=int(args['offset']) if args.get('offset','').isdigit() and len(args['offset'])<10 else 0,seekable=read('live')==b'0')
 try:
     if playable:
         resolved=resolve()
@@ -232,12 +247,16 @@ try:
     else:
         control()
 except Problem as exc:
+    failed('ui.problem',exc)
     dialog.ok(title,str(exc))
 except LookupError as exc:
+    failed('ui.lookup',exc)
     dialog.ok(title,'CABLE Output was not found.' if action=='check' else 'Invalid response: '+type(exc).__name__)
 except Exception as exc:
+    failed('ui.error',exc)
     dialog.ok(title,'Operation failed (%s).'%type(exc).__name__)
 finally:
+    event('ui.return',listing=listing,listed=success,resolved=resolved is not None,elapsed_ms=elapsed(started))
     if playable:
         plugin.setResolvedUrl(handle,resolved is not None,resolved if resolved is not None else gui.ListItem())
     elif handle>=0:
