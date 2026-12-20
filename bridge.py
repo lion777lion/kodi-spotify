@@ -8,7 +8,7 @@ import time
 from http.server import BaseHTTPRequestHandler,ThreadingHTTPServer
 from cable import capture, BLOCK
 from cable import wav, live_packets
-from shared import engine
+from shared import wav_mode
 from pcm_levels import Levels
 import select
 
@@ -27,7 +27,7 @@ class Stream(BaseHTTPRequestHandler):
         if self.path not in self.server.paths:
             self.send_error(404)
             return
-        self.chunked=self.server.video and self.request_version=='HTTP/1.1'
+        self.chunked=self.server.short and self.request_version=='HTTP/1.1'
         if self.chunked:
             self.protocol_version='HTTP/1.1'
         self.send_response(200)
@@ -56,7 +56,7 @@ class Stream(BaseHTTPRequestHandler):
                 return
             sock.settimeout(1)
             s.attach(path,sock,started)
-            encode=live_packets if s.video else bytes
+            encode=live_packets if s.short else bytes
             self.write_audio(s.header)
             event('http.header',index=s.paths.index(path),format=s.format,elapsed_ms=elapsed(started))
             limit=started+12
@@ -76,7 +76,7 @@ class Stream(BaseHTTPRequestHandler):
                 last=s.cursor if s.ready!=path and s.cursor is not None else s.sequence
                 # FFmpeg may close the first HTTP GET after probing, then reopen it.
                 # Preserve the opening samples, including an automatic handoff.
-                if s.video:
+                if s.short:
                     if s.open_cursor is None:
                         s.open_cursor=last
                         s.open_time=started
@@ -87,22 +87,24 @@ class Stream(BaseHTTPRequestHandler):
             event('http.ready',index=s.paths.index(path),buffered=s.sequence-last)
             meter=Levels(s.paths.index(path))
             last_meter=None
+            output_meter=None
             s.prime(path,sock,last)
             last_write=None
             pause_id=s.pause_id
             low=False
             while not s.done.is_set():
-                packet=s.next_block(path,sock,last,last_write if pause_id==s.pause_id else None)
+                packet=s.next_block(path,sock,last)
                 if packet is None:
                     return
                 if select.select([sock],[],[],0)[0] and not sock.recv(1,socket.MSG_PEEK):
                     return
-                last,data=packet
+                seq,data=packet
                 if not data or s.paused:
                     continue
+                last=seq
                 if not s.signal and any(abs(x)>32 for x in memoryview(data).cast('h')):
                     s.signal=True
-                    event('capture.signal',index=s.paths.index(path))
+                    event('capture.signal',index=s.paths.index(path),http_ms=elapsed(started),block=last)
                 self.write_audio(encode(data))
                 now=time.monotonic()
                 backlog=max(0,s.sequence-last)
@@ -118,8 +120,11 @@ class Stream(BaseHTTPRequestHandler):
                     current_meter=s.meter
                     if current_meter is not None and current_meter is not last_meter:
                         last_meter=current_meter
+                        output_meter=Levels(s.paths.index(path),True,'resume.sent_level')
                         event('resume.output',block=last,index=s.paths.index(path),
                               wait_ms=elapsed(last_meter.started))
+                    if current_meter is not None and output_meter and output_meter.windows<100:
+                        output_meter.add(data,last)
                     meter.add(data,last)
                 sent+=len(data)
                 if sent==len(data) or sent//192000!=(sent-len(data))//192000 and sent<=960000:
@@ -156,10 +161,10 @@ class Bridge(ThreadingHTTPServer):
         self.paused=False
         self.floor=0
         self.meter=None
-        self.engine=engine()
-        self.video=self.engine=='VideoPlayer'
-        self.format='wav'
-        self.header=wav()[:36] if self.video else wav()
+        self.engine='PAPlayer'
+        self.short=wav_mode()=='Short blocks'
+        self.format='wav-short' if self.short else 'wav'
+        self.header=wav()[:36] if self.short else wav()
         self.cold=True
         self.open_cursor=None
         self.av_ready=False
@@ -167,7 +172,7 @@ class Bridge(ThreadingHTTPServer):
         self.pause_id=0
         self.next_gap_log=0
         self.requests={}
-        prefix='/vp-' if self.video else '/pa-'
+        prefix='/pa-'
         self.paths=[prefix+secrets.token_urlsafe(24)+'.wav' for _ in range(count)]
         super().__init__(('127.0.0.1',0),handler)
         self.urls=['http://127.0.0.1:%s%s'%(self.server_port,p) for p in self.paths]
@@ -248,7 +253,7 @@ class Bridge(ThreadingHTTPServer):
             request=self.requests.get(self.paths[index])
             if self.active==self.paths[index]:
                 self.av_ready=True
-                if self.video and self.open_time:
+                if self.short and self.open_time:
                     request=self.open_time
         if request is not None and stamp>=request:
             event('player.open_time',index=index,format=self.format,engine=self.engine,
@@ -295,6 +300,15 @@ class Bridge(ThreadingHTTPServer):
         with self.cv:
             # Never prime again after a pause or skip.
             self.pause_id+=1
+            # After Play, Soloist can produce audio before the state reply.
+            # Keep those samples. Skip only whole blocks of digital silence.
+            if resumed and self.frames:
+                marker=max(marker,self.frames[0][0]-1)
+                while marker<self.sequence:
+                    seq,data=self.frames[marker+1-self.frames[0][0]]
+                    if any(data):
+                        break
+                    marker=seq
             self.floor=marker
             self.paused=False
             self.cv.notify_all()
@@ -341,19 +355,10 @@ class Bridge(ThreadingHTTPServer):
             buffered=max(0,self.sequence-last)
         event('pcm.primed',buffered_ms=50*buffered,wait_ms=elapsed(start))
 
-    def next_block(self,path,sock,last,last_write=None):
+    def next_block(self,path,sock,last):
+        # WinMM is the only clock. Hand the cold reserve to Kodi immediately
+        # and wake each reader only as new samples arrive.
         with self.cv:
-            # Smooth bursts with a small reserve. If capture is late, use the
-            # reserve immediately. Never hold up an EOF, pause, or track change.
-            if last_write and 0<self.sequence-last<=5 and self.boundary is None:
-                until=last_write+.048
-                while (not self.done.is_set() and not self.paused and self.active==path
-                       and self.ended!=path and sock in self.readers.get(path,())
-                       and self.sequence-last<=5 and self.boundary is None):
-                    delay=until-time.monotonic()
-                    if delay<=0:
-                        break
-                    self.cv.wait(delay)
             self.cv.wait_for(lambda:self.done.is_set() or self.ended==path or (not self.paused and self.sequence>last)
                              or sock not in self.readers.get(path,()) or self.active!=path,.2)
             if self.done.is_set() or sock not in self.readers.get(path,()) or self.active!=path:

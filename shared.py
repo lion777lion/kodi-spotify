@@ -113,27 +113,19 @@ def error(code):
     return ('This Soloist build has expired. Update Soloist.' if code == 10 else
             'Soloist exited (code %s). See lionstream.log.' % code)
 
-def engine():
-    return 'PAPlayer' if read('engine035')==b'pa' else 'VideoPlayer'
+def wav_mode():
+    return 'Standard' if read('wav036')==b'standard' else 'Short blocks'
 
-def use_video(path):
-    # The URL pins the choice for all tracks of the current playback session.
-    return path.rsplit('/',1)[-1].startswith('vp-')
-
-def configure_audio(item,video):
+def configure_audio(item):
     item.setMimeType('audio/wav')
     item.setContentLookup(False)
     item.setProperty('IsInternetStream','true')
     item.setProperty('IsPlayable','true')
-    if video:
-        item.setProperty('inputstream','inputstream.ffmpeg')
-        item.setProperty('inputstream-player','videodefaultplayer')
-        item.setProperty('isrealtimestream','true')
 
 def audio_item(path,row):
     import xbmcgui
     item=xbmcgui.ListItem(label=row[1],label2=row[2],path=path)
-    configure_audio(item,use_video(path))
+    configure_audio(item)
     from metadata import apply
     apply(item,row)
     return item

@@ -43,7 +43,11 @@ class Resume:
 
     def release(self, reason, marker, now):
         self.pending = False
-        self.stream.release(marker, resumed=reason!="timeout")
+        if self.sent:
+            # Exclude audio captured while paused. Keep up to 500 ms from
+            # after the actual play command if the acknowledgement was late.
+            marker=max(self.floor,marker-10)
+        self.stream.release(marker, resumed=self.sent)
         event('resume.release', reason=reason, block=marker, wait_ms=int((now-self.start)*1000))
 
     def tick(self, now):

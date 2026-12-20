@@ -5,9 +5,10 @@ from lionlog import event
 
 class Levels:
     """Meter the primary outgoing PCM stream. Samples pass through unchanged."""
-    def __init__(self,index,resume=False):
+    def __init__(self,index,resume=False,label=None):
         self.started=time.monotonic()
         self.resume=resume
+        self.label=label or ('resume.level' if resume else 'pcm.level')
         self.index=index
         self.samples=self.power=self.peak=self.clipped=self.windows=0
 
@@ -25,7 +26,7 @@ class Levels:
             if self.resume or self.windows<=5 or self.windows%10==0 or self.clipped:
                 def db(x):
                     return round(20*math.log10(x/32768),1) if x else 'silence'
-                event('resume.level' if self.resume else 'pcm.level',index=self.index,
+                event(self.label,index=self.index,
                       elapsed_ms=self.windows*(100 if self.resume else 1000),
                       block=block,held=held,peak_dbfs=db(self.peak),
                       rms_dbfs=db(math.sqrt(self.power/self.samples)),full_scale=self.clipped)
