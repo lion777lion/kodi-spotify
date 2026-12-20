@@ -31,7 +31,7 @@ home = [('liked','Liked Songs'),('playlists','Playlists'),('artists','Artists'),
         ('search','Search'),('settings','Settings')]
 controls = [('web','Sign in to Spotify Web API'),('setup','Configure Soloist'),
             ('pair','Pair with Spotify Connect'),('check','Check VB-CABLE'),
-            ('play','Play a track by link or URI'),('stop','Stop playback'),('seekmode','Seekable playback'),('logpath','Show log location')]
+            ('play','Play a track by link or URI'),('stop','Stop playback'),('logpath','Show log location')]
 
 def url(view,**kwargs):
     return base+'?'+urlencode(dict(view=view,**kwargs))
@@ -54,8 +54,7 @@ def directory():
         return
     if action=='settings':
         for v,label in controls:
-            state=('Off' if read('live')!=b'0' else 'On') if v=='seekmode' else ''
-            li=item(label,'settings',state)
+            li=item(label,'settings')
             if v=='play':
                 li.setProperty('IsPlayable','true')
             plugin.addDirectoryItem(handle,url(v),li,False)
@@ -115,13 +114,6 @@ def control():
     if action=='logpath':
         from lionlog import PATH
         dialog.ok(title,PATH)
-        return
-    if action=='seekmode':
-        live = read('live')==b'0'
-        event('mode.changed',seekable=not live)
-        save('live',b'1' if live else b'0')
-        dialog.ok(title,('Live stream' if live else 'Seekable playback')+' enabled for the next queue.')
-        xbmc.executebuiltin('Container.Refresh')
         return
     if action=='stop':
         window.setProperty(PROP,'stop')
@@ -238,7 +230,7 @@ success=False
 resolved=None
 started=time.monotonic()
 views={'home','liked','playlists','artists','albums','made','recent','search','results','artist','album','playlist','start','settings'}|set(dict(controls))
-event('ui.open',action=action if action in views else 'unknown',offset=int(args['offset']) if args.get('offset','').isdigit() and len(args['offset'])<10 else 0,seekable=read('live')==b'0')
+event('ui.open',action=action if action in views else 'unknown',offset=int(args['offset']) if args.get('offset','').isdigit() and len(args['offset'])<10 else 0)
 try:
     if playable:
         resolved=resolve()

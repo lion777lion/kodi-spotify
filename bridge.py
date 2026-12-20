@@ -7,7 +7,8 @@ import threading
 import time
 from http.server import BaseHTTPRequestHandler,ThreadingHTTPServer
 from cable import capture, BLOCK
-from shared import control
+from cable import wav
+import select
 
 def interrupt(sock):
     if sock is not None:
@@ -32,6 +33,48 @@ class Stream(BaseHTTPRequestHandler):
         self.end_headers()
         return True
 
+    def do_GET(self):
+        started=time.monotonic()
+        s=self.server
+        path=self.path
+        sock=self.connection
+        try:
+            if not self.do_HEAD():
+                return
+            sock.settimeout(1)
+            self.wfile.write(wav())
+            s.attach(path,sock)
+            limit=started+12
+            while path!=s.active:
+                if not s.listening(path,sock) or time.monotonic()>limit:
+                    return
+                self.wfile.write(bytes(BLOCK))
+                s.done.wait(.05)
+            with s.cv:
+                if path!=s.active or not s.listening(path,sock):
+                    return
+                last=s.cursor if s.ready!=path and s.cursor is not None else s.sequence
+                s.ready=path
+                s.cursor=None
+            event('http.ready',index=s.paths.index(path),buffered=s.sequence-last)
+            while not s.done.is_set():
+                packet=s.next_block(path,sock,last)
+                if packet is None:
+                    return
+                if select.select([sock],[],[],0)[0] and not sock.recv(1,socket.MSG_PEEK):
+                    return
+                last,data=packet
+                if not data or s.paused:
+                    continue
+                if not s.signal and any(abs(x)>32 for x in memoryview(data).cast('h')):
+                    s.signal=True
+                    event('capture.signal',index=s.paths.index(path))
+                self.wfile.write(data)
+        except OSError as exc:
+            failed('http.disconnect',exc)
+        finally:
+            event('http.end',elapsed_ms=elapsed(started))
+
 class Bridge(ThreadingHTTPServer):
     daemon_threads=True
     block_on_close=False
@@ -43,20 +86,20 @@ class Bridge(ThreadingHTTPServer):
         self.clients=set()
         self.readers={}
         self.primary={}
-        self.frames=collections.deque(maxlen=12)
+        self.frames=collections.deque(maxlen=160)
         self.sequence=0
         self.signal=False
         self.active=self.ready=self.failure=None
-        self.source=self.finished=self.restart=self.warning=None
-        self.pending=None
+        self.warning=None
+        self.boundary=None
+        self.cursor=None
         self.paused=False
-        self.sizes={}
         self.paths=['/'+secrets.token_urlsafe(24)+'.wav' for _ in range(count)]
         super().__init__(('127.0.0.1',0),handler)
         self.urls=['http://127.0.0.1:%s%s'%(self.server_port,p) for p in self.paths]
         event('bridge.start',tracks=count)
         self.workers=[]
-        for target in (self.serve,self.record,self.commands):
+        for target in (self.serve,self.record):
             t=threading.Thread(target=target,daemon=True)
             self.workers.append(t)
             t.start()
@@ -116,17 +159,16 @@ class Bridge(ThreadingHTTPServer):
             self.cv.notify_all()
         event('http.attach',index=self.paths.index(path),clients=count,reader=id(sock)%100000)
 
-    def activate(self,path):
+    def activate(self,path,cursor=None):
         with self.cv:
             if self.active==path:
                 return
             old=self.readers.pop(self.active,())
             self.primary.pop(self.active,None)
-            if self.pending:
-                self.pending[3].set()
-            self.pending=None
             self.active=path
-            self.source=self.ready=self.finished=self.restart=None
+            self.ready=None
+            self.cursor=cursor
+            self.boundary=None
             self.signal=self.paused=False
             self.cv.notify_all()
         for sock in old:
@@ -159,45 +201,16 @@ class Bridge(ThreadingHTTPServer):
                 return None
             if self.sequence<=last:
                 return last,None
+            if self.boundary is not None and last>=self.boundary:
+                self.cv.wait(.05)
+                return last,None
             return self.frames[max(0,last+1-self.frames[0][0])]
-
-    def seek(self,path,sock,ms):
-        event=threading.Event()
-        with self.cv:
-            if self.active!=path or sock not in self.readers.get(path,()):
-                return
-            if self.pending:
-                self.pending[3].set()
-            self.primary[path]=sock
-            self.pending=(path,sock,ms,event)
-            self.cv.notify_all()
-        # A slow controller cannot hold up an HTTP request indefinitely.
-        event.wait(.45)
-
-    def commands(self):
-        while not self.done.is_set():
-            with self.cv:
-                self.cv.wait_for(lambda:self.done.is_set() or self.pending is not None,.3)
-                job=self.pending
-                self.pending=None
-            if not job:
-                continue
-            path,sock,ms,event=job
-            try:
-                if not self.done.is_set() and self.active==path and self.listening(path,sock):
-                    if not control('seek',ms) and self.active==path and not self.done.is_set():
-                        self.warning='Soloist rejected the seek. Turn off Seekable playback if necessary.'
-            finally:
-                event.set()
 
     def close(self):
         start=time.monotonic()
         event('bridge.close',clients=len(self.clients),readers=len(self.readers))
         self.done.set()
         with self.cv:
-            if self.pending:
-                self.pending[3].set()
-            self.pending=None
             self.readers.clear()
             self.primary.clear()
             sockets=tuple(self.clients)

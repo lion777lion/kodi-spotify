@@ -44,15 +44,13 @@ def protect(data, decrypt=False):
     finally:
         c.windll.kernel32.LocalFree(c.c_void_p(dst.data))
 
-def launch(track=None, control=False):
+def launch(daemon=False):
     exe = read('exe').decode()
     key = protect(read('key.bin'), True).decode()
     args = [exe, '-n', 'Lion Kodi', '-k', key, '-D', os.path.join(ROOT,'data'),
-            '-C', os.path.join(ROOT,'cache'), '-z', '100']
-    if track and control:
-        args += ['--ws','127.0.0.1:0']
-    args += ['--single-track', 'spotify:track:' + track] if track else ['--pair']
-    event('soloist.launch',mode='track' if track else 'pair',ws=control)
+            '-C', os.path.join(ROOT,'cache'), '-z', '512']
+    args += ['--ws','127.0.0.1:0'] if daemon else ['--pair']
+    event('soloist.launch',mode='session' if daemon else 'pair',cache_mb=512)
     proc=subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                             stderr=subprocess.DEVNULL, creationflags=0x08000000)
     event('soloist.started',pid=proc.pid)
@@ -84,27 +82,9 @@ def audio_item(path,row):
     item=xbmcgui.ListItem(label=row[1],label2=row[2],path=path)
     item.setMimeType('audio/wav')
     item.setContentLookup(False)
-    if not duration(row):
-        item.setProperty('IsInternetStream','true')
+    item.setProperty('IsInternetStream','true')
     item.setProperty('IsPlayable','true')
     from metadata import apply
     apply(item,row)
     return item
 
-def duration(row):
-    ms = row[3].get('duration',0) if len(row)>3 else 0
-    return ms if 0 < ms < 22000000 and read('live')==b'0' else 0
-
-def control(command, *args):
-    started=time.monotonic()
-    event('soloist.command',cmd=command,ms=args[0] if command=='seek' else None)
-    try:
-        result=subprocess.run([read('exe').decode(),'ctl','-D',os.path.join(ROOT,'data'),
-                               command,*map(str,args)],stdin=subprocess.DEVNULL,
-                              stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,
-                              timeout=3,creationflags=0x08000000)
-        event('soloist.result',cmd=command,code=result.returncode,elapsed_ms=elapsed(started))
-        return result.returncode==0
-    except (OSError,subprocess.TimeoutExpired) as exc:
-        failed('soloist.command.error',exc)
-        return False

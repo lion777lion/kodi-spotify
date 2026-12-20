@@ -15,7 +15,7 @@ class Observer(xbmc.Monitor):
     stopped_at=0.0
     def onNotification(self,sender,method,data):
         if method in ('Player.OnPlay','Player.OnAVStart','Player.OnAVChange','Player.OnPause',
-                      'Player.OnResume','Player.OnSeek','Player.OnStop','Player.OnSpeedChanged',
+                      'Player.OnResume','Player.OnStop','Player.OnSpeedChanged',
                       'Playlist.OnClear','Playlist.OnAdd','Playlist.OnRemove') and win.getProperty(PROP+'.busy'):
             if method=='Player.OnStop':
                 try:

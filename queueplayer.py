@@ -1,16 +1,34 @@
-from lionlog import event, failed, elapsed
-"""One loopback WAV per playlist entry. Only the active URL may open WinMM."""
+"""Kodi owns playlist order. Soloist owns the playback cache and one lookahead."""
 import json
-from lionlog import Watch
-
 import time
 import xbmc
-
+from lionlog import Watch, event, elapsed
 from shared import PROP, track_id, launch, stop, error, audio_item
-from bridge import Bridge
-from seekstream import SeekStream, BPM, HEADER
-from shared import duration, control
+from bridge import Bridge, Stream
+from session import Session
 from cable import device
+
+def following(playlist,urls,index):
+    if xbmc.getCondVisibility('Playlist.IsRepeatOne'):
+        return index
+    pos=playlist.getposition()
+    size=playlist.size()
+    if pos<0:
+        pos=index
+    if not size:
+        return None
+    if pos+1>=size and not xbmc.getCondVisibility('Playlist.IsRepeatAll'):
+        return None
+    try:
+        path=playlist[(pos+1)%size].getPath().split('|')[0]
+        if path in urls:
+            return urls.index(path)
+        # The initially resolved item can retain the original plugin URL.
+        if path.startswith('plugin://plugin.audio.lionstream/'):
+            return -1
+    except (RuntimeError,IndexError,AttributeError):
+        pass
+    return -1
 
 def play_page(request, window, monitor, notify):
     start, rows, token = json.loads(request)
@@ -21,88 +39,70 @@ def play_page(request, window, monitor, notify):
     event('cable.detected')
     player = xbmc.Player()
     playlist = xbmc.PlayList(xbmc.PLAYLIST_MUSIC)
-    stream = Bridge(SeekStream,len(rows))
-    stream.sizes = {path:HEADER+BPM*duration(row) for path,row in zip(stream.paths,rows) if duration(row)}
-    event('queue.mode',finite=len(stream.sizes),live=len(rows)-len(stream.sizes))
+    stream=Bridge(Stream,len(rows))
+    uris=['spotify:track:'+row[0] for row in rows]
     watch=Watch()
-    last_report=0
-    last_code=None
-    def begin(i):
-        if stream.active in stream.sizes:
-            process=launch(rows[i][0],control=True)
-            stream.source=stream.active
-            return process
-        return launch(rows[i][0])
-    current_pause=False
-    proc = None
-    current = None
+    proc=link=None
+    current=None
     opened=time.monotonic()
-    initial=True
-    first_reader=None
-    def abort_audio(reason):
-        event('queue.abort',reason=reason)
-        if current is not None and not window.getProperty(PROP):
-            watch.mark('player.stop_request')
+    initialized=len(rows)==1
+    deadline=opened+25
+    report=check=0
+    authenticated=started=matched=playing=switching=paused=False
+    actual=queued=boundary=idle=None
+    repeat=activated=False
+    def abort(msg):
+        event('queue.abort',index=current)
+        if not window.getProperty(PROP) and (current is not None or stream.ready):
             xbmc.executebuiltin('PlayerControl(Stop)',False)
+        notify(msg)
     try:
-        reply = PROP+'.response.'+token
-        # Only the URL from this resolve is eligible to start before OnAVStart.
-        # Other connections can be Kodi prefetches.
+        reply=PROP+'.response.'+token
         stream.activate(stream.paths[start])
         window.setProperty(reply+'.sent','1')
         window.setProperty(reply,stream.urls[start])
         event('queue.resolved',index=start)
-        # Wait until Kodi finishes resolving the selected plugin item. Only then
-        # can we attach its siblings without racing the original PlayMedia call.
-        initialized = len(rows)==1
-        deadline = time.monotonic()+25
-        end = None
-        switching = False
-        while not monitor.waitForAbort(.1):
+        while not monitor.waitForAbort(.05):
+            now=time.monotonic()
             watch.mark('service.poll')
             window.setProperty(PROP+'.alive',str(time.time()))
             if window.getProperty(PROP):
                 event('queue.interrupted')
                 break
-            now = time.monotonic()
-            stopped=getattr(monitor,'stopped_at',0)
-            if isinstance(stopped,(int,float)) and stopped>=opened and now-stopped>=.15:
-                event('queue.stop_received',index=current,wait_ms=elapsed(stopped))
+            stopped=monitor.stopped_at
+            if stopped>=opened and now-stopped>=.15:
+                event('queue.stop_received',index=current)
                 break
-            if now-last_report>=5:
-                last_report=now
-                event('queue.pulse',index=current,blocks=stream.sequence,clients=len(stream.clients),readers=len(stream.readers),
-                      ready=bool(stream.ready),signal=stream.signal,paused=stream.paused,process=proc is not None,
-                      switching=switching,finished=bool(stream.finished))
-            if initial and proc is None and stream.ready==stream.paths[start] and stream.active in stream.readers:
-                if first_reader is None:
-                    first_reader=now
-                elif now-first_reader>=.15:
-                    event('source.early_start',index=start)
-                    watch.mark('source.launch')
-                    proc=begin(start)
+            if stream.failure:
+                abort('VB-CABLE error: '+stream.failure)
+                break
+            if now>=report:
+                report=now+5
+                event('queue.pulse',index=current,blocks=stream.sequence,clients=len(stream.clients),
+                      signal=stream.signal,paused=paused,playing=playing,queued=queued,switching=switching)
+            if proc is None and stream.ready and stream.active in stream.readers:
+                watch.mark('source.launch')
+                proc=launch(daemon=True)
+                link=Session(proc,stream)
+            if proc and proc.poll() is not None:
+                abort(error(proc.returncode))
+                break
             watch.mark('player.getPlayingFile')
             try:
-                url = player.getPlayingFile().split('|')[0] if player.isPlaying() else ''
+                url=player.getPlayingFile().split('|')[0] if player.isPlaying() else ''
             except RuntimeError:
-                url = ''
-            watch.mark('player.check')
+                url=''
             if url not in stream.urls:
-                if initial and proc is not None and stream.active not in stream.readers:
-                    event('source.startup_disconnected')
-                    break
                 if current is not None and not switching:
-                    event('player.left',other=bool(url),signal=stream.signal)
-                    stream.activate(None)
-                    stop(proc)
-                    proc = None
-                    current = None
-                    deadline = now+2
-                if now > deadline:
-                    event('queue.inactive',other=bool(url))
+                    if url or now-last_seen>1.5:
+                        event('player.left',other=bool(url))
+                        break
+                if now>deadline and (current is None or switching):
+                    event('queue.inactive')
                     break
                 continue
-            index = stream.urls.index(url)
+            last_seen=now
+            index=stream.urls.index(url)
             if not initialized:
                 initialized=True
                 watch.mark('playlist.inspect')
@@ -125,146 +125,143 @@ def play_page(request, window, monitor, notify):
                     event('playlist.populated',size=playlist.size(),position=playlist.getposition())
                 else:
                     event('playlist.preserved',size=size,position=pos)
-            if index != current:
-                event('player.transition',previous=current,index=index,previous_signal=stream.signal,requested=switching)
-                if not initial or index!=start:
-                    stream.activate(stream.paths[index])
-                    stop(proc)
-                    proc=None
-                initial=False
-                current = index
-                last_code=None
-                event('player.track',index=index,finite=stream.active in stream.sizes)
-                current_pause = False
-                deadline = now+(60 if proc is not None else 25)
-                end = None
-                switching = False
-            if switching:
-                if now > deadline:
-                    notify('Kodi did not advance to the next track.')
-                    break
-                continue
-            if stream.warning:
-                event('stream.warning')
-                notify(stream.warning)
-                stream.warning=None
-            if stream.restart==stream.active:
-                event('queue.restart')
-                stream.restart=None
-                stop(proc)
-                proc=None
-                stream.source=None
-                current_pause=stream.paused=False
-                stream.signal=False
-                last_code=None
-                end=None
+            if index!=current:
+                adopt=switching and actual==uris[index] and boundary is not None
+                event('player.transition',previous=current,index=index,buffered=adopt)
+                stream.activate(stream.paths[index],boundary if adopt else None)
+                current=index
+                started=matched=playing=adopt
+                switching=paused=False
+                idle=queued=boundary=None
                 deadline=now+25
-            if stream.failure:
-                event('stream.failure',failure=stream.failure)
-                abort_audio('audio_error')
-                notify('VB-CABLE error: '+stream.failure)
+                check=0
+                if not adopt:
+                    actual=None
+                else:
+                    link.command('get_state')
+            if now>deadline and (switching or not matched or not stream.signal) and not paused:
+                abort('Kodi did not advance to the next track.' if switching else
+                      'Playback timed out. Check Soloist, pairing and CABLE Output.')
                 break
-            if proc is None:
-                if stream.ready == stream.active and stream.active in stream.readers:
-                    watch.mark('source.launch')
-                    proc = begin(index)
-                    deadline = now+60
-                elif now > deadline:
-                    event('stream.ready_timeout')
-                    abort_audio('open_timeout')
-                    notify('Kodi could not open the track stream.')
-                    break
+            if not link:
                 continue
-            code = proc.poll()
-            if code!=last_code:
-                event('source.exit',index=index,code=code)
-                last_code=code
-            if code is None:
-                watch.mark('player.pause_state')
-                paused=xbmc.getCondVisibility('Player.Paused')
-                if paused!=current_pause:
-                    event('player.pause',enabled=paused)
-                    current_pause=paused
-                    if stream.active in stream.sizes:
-                        watch.mark('soloist.pause_resume')
-                        if paused:
-                            stream.paused=control('pause')
-                        elif stream.paused:
-                            resumed=control('play')
-                            stream.paused=False
-                            if not resumed:
-                                notify('Soloist could not resume playback.')
-                if paused:
-                    deadline=now+60
-                if now > deadline and not stream.signal:
-                    event('capture.no_signal')
-                    abort_audio('silent_timeout')
-                    notify('No signal on CABLE Output. Check the Soloist audio device.')
+            watch.mark('soloist.events')
+            for _ in range(64):
+                if link.inbox.empty():
                     break
-                continue
-            if code:
-                abort_audio('process_failure')
-                notify(error(code))
-                break
-            if not stream.signal:
-                if end is None:
-                    end=now+1
-                if now<end:
+                msg,marker=link.inbox.get_nowait()
+                kind=msg.get('type')
+                if kind=='offline':
+                    abort('Lost the local Soloist connection.')
+                    return
+                if kind=='auth_state':
+                    authenticated=bool(msg.get('logged_in'))
+                    event('soloist.auth',ready=authenticated)
+                elif kind in ('command_result','error'):
+                    event('soloist.reply',kind=kind,cmd=msg.get('command'))
+                if kind=='queue_changed' and started and not switching:
+                    upcoming=msg.get('upcoming') or []
+                    if upcoming and queued is not None:
+                        first=(upcoming[0].get('item') or {}).get('uri')
+                        event('queue.confirm',expected=first==uris[queued])
+                if not started or switching:
                     continue
-                event('queue.abort_silent',index=index)
-                abort_audio('silent_exit')
-                notify('Soloist exited without audio. Check CABLE Input and the Lion Stream log.')
-                break
-            if stream.finished==stream.active:
-                # The finite stream has reached EOF. Kodi handles auto-next,
-                # shuffle and repeat. Do not send a second next command.
+                if kind in ('track_changed','playback_state'):
+                    uri=(msg.get('item') or {}).get('uri')
+                    if uri:
+                        actual=uri
+                        if uri==uris[index]:
+                            matched=True
+                            idle=None
+                        elif matched and playing and not paused:
+                            boundary=marker
+                            stream.boundary=marker
+                            event('source.changed',expected=queued is not None and uri==uris[queued])
+                if kind in ('playback_changed','playback_state'):
+                    status=msg.get('status')
+                    event('source.state',status=status)
+                    if status=='playing' and (not actual or matched):
+                        playing=True
+                        idle=None
+                    elif status=='idle' and matched and playing and not paused:
+                        idle=now
+            if switching or not authenticated:
                 continue
-            if end is None:
-                end = now+1.5
-                event('source.drain',signal=stream.signal)
-            if now >= end and not xbmc.getCondVisibility("Player.Paused"):
-                if stream.active in stream.sizes:
-                    # Drain the small remaining audio buffer and let Kodi see EOF.
-                    if now-end < 4:
-                        continue
-                    if xbmc.getCondVisibility('Playlist.IsRepeatOne'):
-                        event('queue.repeat_finite',index=index)
-                        pos=playlist.getposition()
-                        if pos<0:
-                            player.play(url,audio_item(url,rows[index]))
-                        else:
-                            player.playselected(pos)
-                        end=now+15
-                        stream.finished=stream.active
-                        continue
-                if xbmc.getCondVisibility('Playlist.IsRepeatOne'):
-                    # The WAV endpoint stays open. Repeat the source directly,
-                    # without waiting for Kodi to select a different URL.
+            if not started:
+                if stream.ready!=stream.active:
+                    continue
+                if not activated:
+                    link.command('activate')
+                    activated=True
+                link.command('play',uri=uris[index])
+                link.command('get_state')
+                started=True
+                if repeat:
+                    link.command('set_repeat_track',enabled=False)
+                    repeat=False
+                event('source.start',index=index,elapsed_ms=elapsed(opened))
+                continue
+            if not matched:
+                continue
+            watch.mark('player.pause')
+            state=xbmc.getCondVisibility('Player.Paused')
+            if state!=paused:
+                paused=stream.paused=state
+                link.command('pause' if state else 'play')
+                deadline=now+25
+                event('player.pause',enabled=state)
+            if paused:
+                continue
+            if matched and not playing and now>deadline:
+                abort('Soloist did not start playback.')
+                break
+            if now<check and boundary is None and idle is None:
+                continue
+            check=now+.75
+            watch.mark('playlist.next')
+            nxt=following(playlist,stream.urls,index)
+            one=nxt==index
+            if boundary is not None or (idle is not None and now-idle>.25):
+                if not stream.signal:
+                    abort('Soloist switched tracks without audio. Check CABLE Output.')
+                    break
+                if one:
+                    link.command('play',uri=uris[index])
+                    boundary=stream.boundary=idle=queued=None
+                    matched=playing=False
+                    deadline=now+25
                     event('queue.repeat',index=index)
-                    last_code=None
-                    stream.signal = False
-                    watch.mark('source.launch')
-                    proc = begin(index)
-                    end = None
-                    deadline = now+60
-                    continue
-                pos = playlist.getposition()
-                if len(rows)==1 or (pos if pos>=0 else index)+1 >= len(rows):
+                elif nxt is None:
+                    event('queue.end')
                     break
-                switching = True
-                deadline = now+15
-                event('queue.auto_next',index=index,pos=pos)
-                watch.mark('player.playnext')
-                player.playnext()
+                else:
+                    event('queue.auto_next',index=index,next=nxt)
+                    switching=True
+                    deadline=now+8
+                    watch.mark('player.playnext')
+                    player.playnext()
+                continue
+            if not playing or not stream.signal:
+                continue
+            if repeat!=one:
+                link.command('set_repeat_track',enabled=one)
+                repeat=one
+            # A change in Kodi's order takes precedence on transition.
+            # Soloist has no remove-from-queue command. Do not append a
+            # second prediction when the first becomes stale.
+            if queued is None and nxt is not None and nxt>=0 and not one and uris[nxt]!=uris[index]:
+                queued=nxt
+                link.command('add_to_queue',uri=uris[nxt])
+                event('queue.lookahead',index=index,next=nxt)
     finally:
-        # Interrupt reads first. A Stop issued by Kodi must not be re-entered.
+        event('queue.closing',index=current)
         try:
-            event('queue.closing',index=current)
             watch.mark('bridge.close')
             stream.close()
         finally:
             try:
-                watch.mark('source.stop')
+                if link:
+                    link.close()
                 stop(proc)
             finally:
                 watch.close()
