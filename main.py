@@ -8,7 +8,7 @@ from urllib.parse import parse_qsl, urlencode
 import xbmc
 import xbmcgui as gui
 import xbmcplugin as plugin
-from shared import PROP,read,save,protect,launch,stop,error,track_id
+from shared import PROP,read,save,protect,launch,stop,error,track_id,container
 from spotify_api import login,session,Problem
 from catalog import fetch
 from metadata import apply,details,names
@@ -31,7 +31,7 @@ home = [('liked','Liked Songs'),('playlists','Playlists'),('artists','Artists'),
         ('search','Search'),('settings','Settings')]
 controls = [('web','Sign in to Spotify Web API'),('setup','Configure Soloist'),
             ('pair','Pair with Spotify Connect'),('check','Check VB-CABLE'),
-            ('play','Play a track by link or URI'),('stop','Stop playback'),('logpath','Show log location')]
+            ('play','Play a track by link or URI'),('stop','Stop playback'),('format','Audio stream format'),('logpath','Show log location')]
 
 def url(view,**kwargs):
     return base+'?'+urlencode(dict(view=view,**kwargs))
@@ -54,7 +54,7 @@ def directory():
         return
     if action=='settings':
         for v,label in controls:
-            li=item(label,'settings')
+            li=item(label,'settings',container().upper() if v=='format' else '')
             if v=='play':
                 li.setProperty('IsPlayable','true')
             plugin.addDirectoryItem(handle,url(v),li,False)
@@ -111,6 +111,14 @@ def directory():
         dialog.ok(title,'No saved Spotify playlists found.' if action=='made' else 'No available items.')
 
 def control():
+    if action=='format':
+        choice=dialog.select('Audio stream format for the next session',
+                             ['CAF (default)', 'WAV (compatibility)'],
+                             preselect=int(container()=='wav'))
+        if choice in (0,1):
+            save('container',(b'caf',b'wav')[choice])
+            xbmc.executebuiltin('Container.Refresh')
+        return
     if action=='logpath':
         from lionlog import PATH
         dialog.ok(title,PATH)

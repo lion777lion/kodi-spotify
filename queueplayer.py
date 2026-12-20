@@ -56,6 +56,9 @@ def playback_index(stream,url,current,switching):
         return readers[0],'reader'
     return None,'waiting'
 
+def track_duration(row):
+    return (row[3].get('duration',0) or 0)/1000 if len(row)>3 else 0
+
 def play_page(request, window, monitor, notify):
     start, rows, token = json.loads(request)
     if not 0 <= start < len(rows) <= 50 or not all(t and track_id(t)==t for t,*_ in rows):
@@ -77,6 +80,10 @@ def play_page(request, window, monitor, notify):
     authenticated=started=matched=playing=switching=paused=False
     actual=queued=boundary=idle=None
     repeat=activated=False
+    confirmed=queue_head=queue_query=None
+    sync_started=sync_poll=0
+    due=0
+    pause_at=None
     def abort(msg):
         event('queue.abort',index=current)
         if not window.getProperty(PROP) and (current is not None or stream.ready):
@@ -159,8 +166,13 @@ def play_page(request, window, monitor, notify):
                 adopt=switching and actual==uris[index] and boundary is not None
                 event('player.transition',previous=current,index=index,buffered=adopt,origin=origin)
                 opened=now
-                if current is not None and not switching and started and not paused:
-                    link.command('pause')
+                # Consume the queued item only when Soloist confirmed its URI.
+                advance=(not switching and not paused and current is not None
+                         and confirmed==uris[index] and queued==index and not repeat)
+                confirmed=queue_head=queue_query=None
+                pause_at=None
+                due=now+max(0,track_duration(rows[index])-20)
+                sync_started=sync_poll=0
                 stream.activate(stream.paths[index],boundary if adopt else None)
                 current=index
                 started=matched=playing=adopt
@@ -191,11 +203,17 @@ def play_page(request, window, monitor, notify):
                     event('soloist.auth',ready=authenticated)
                 elif kind in ('command_result','error'):
                     event('soloist.reply',kind=kind,cmd=msg.get('command'))
-                if kind=='queue_changed' and started:
+                if kind in ('playback_state','volume_changed') and isinstance(msg.get('volume'),(float,int)):
+                    event('source.volume',percent=msg['volume'])
+                if kind=='queue_changed' and started and matched:
                     upcoming=msg.get('upcoming') or []
-                    if upcoming and queued is not None:
-                        first=(upcoming[0].get('item') or {}).get('uri')
-                        event('queue.confirm',expected=first==uris[queued])
+                    first=upcoming[0] if upcoming else {}
+                    queue_head=(first.get('item') or {}).get('uri') or ''
+                    if queued is not None:
+                        confirmed=queue_head if queue_head==uris[queued] else None
+                        event('queue.confirm',expected=bool(confirmed),source=first.get('source'))
+                    elif queue_query is not None:
+                        check=0
                 if not started:
                     continue
                 if kind in ('track_changed','playback_state'):
@@ -205,14 +223,23 @@ def play_page(request, window, monitor, notify):
                         if uri==uris[index]:
                             matched=True
                             idle=None
-                        elif matched and playing and not paused:
+                        elif matched and playing and not paused and boundary is None:
                             boundary=marker
                             stream.boundary=marker
                             event('source.changed',expected=queued is not None and uri==uris[queued])
+                if matched and actual==uris[index] and not paused and kind in ('position_sync','playback_state'):
+                    pos=(msg.get('position') or {}).get('position_ms')
+                    duration=track_duration(rows[index])
+                    if duration and isinstance(pos,(int,float)) and 0<=pos<=duration*1000:
+                        due=now+max(0,duration-pos/1000-20)
                 if kind in ('playback_changed','playback_state'):
                     status=msg.get('status')
                     event('source.state',status=status)
-                    if status=='playing' and (not actual or matched):
+                    if status=='playing' and actual==uris[index] and matched and not paused:
+                        if stream.paused and sync_started:
+                            stream.release(marker)
+                            event('audio.synced',index=index,wait_ms=elapsed(sync_started),block=marker)
+                            sync_started=0
                         playing=True
                         idle=None
                     elif status=='idle' and matched and playing and not paused:
@@ -225,21 +252,47 @@ def play_page(request, window, monitor, notify):
                 if not activated:
                     link.command('activate')
                     activated=True
-                link.command('play',uri=uris[index])
+                if advance:
+                    link.command('skip_next')
+                else:
+                    link.command('play',uri=uris[index])
                 link.command('get_state')
+                sync_started=now
+                sync_poll=now+.65
                 started=True
                 if repeat:
                     link.command('set_repeat_track',enabled=False)
                     repeat=False
                 event('source.start',index=index,elapsed_ms=elapsed(opened))
                 continue
+            if sync_started and now>=sync_poll and not paused:
+                if advance and not matched and now-sync_started>1.3:
+                    advance=False
+                    link.command('play',uri=uris[index])
+                    event('queue.skip_fallback',index=index)
+                link.command('get_state')
+                sync_poll=now+1
             if not matched:
                 continue
             watch.mark('player.pause')
             state=xbmc.getCondVisibility('Player.Paused')
             if state!=paused:
-                paused=stream.paused=state
-                link.command('pause' if state else 'play')
+                paused=state
+                stream.hold()
+                playing=False
+                idle=None
+                if state:
+                    pause_at=now
+                    sync_started=0
+                    link.command('pause')
+                else:
+                    if pause_at is not None:
+                        due+=now-pause_at
+                    pause_at=None
+                    link.command('play')
+                    link.command('get_state')
+                    sync_started=now
+                    sync_poll=now+.65
                 deadline=now+25
                 event('player.pause',enabled=state)
             if paused:
@@ -258,7 +311,11 @@ def play_page(request, window, monitor, notify):
                     abort('Soloist switched tracks without audio. Check CABLE Output.')
                     break
                 if one:
+                    stream.hold()
+                    sync_started=now
+                    sync_poll=now+.65
                     link.command('play',uri=uris[index])
+                    link.command('get_state')
                     boundary=stream.boundary=idle=queued=None
                     matched=playing=False
                     deadline=now+25
@@ -278,15 +335,28 @@ def play_page(request, window, monitor, notify):
                         stream.finish()
                 continue
             if not playing or not stream.signal:
+                check=now+.05
                 continue
             if repeat!=one:
                 link.command('set_repeat_track',enabled=one)
                 repeat=one
-            # A change in Kodi's order takes precedence on transition.
-            # Soloist has no remove-from-queue command. Do not append a
-            # second prediction when the first becomes stale.
-            if queued is None and nxt is not None and nxt>=0 and not one and uris[nxt]!=uris[index]:
-                queued=nxt
+            # Keep speculative items out of Soloist during rapid manual changes.
+            # A pre-existing user queue cannot be cleared via this API.
+            if now<due or queued is not None or nxt is None or nxt<0 or one or uris[nxt]==uris[index]:
+                continue
+            if queue_query is None:
+                queue_query=now
+                queue_head=None
+                link.command('get_queue',limit=1)
+                check=now+.2
+                continue
+            if queue_head is None and now-queue_query<.15:
+                continue
+            queued=nxt
+            if queue_head==uris[nxt]:
+                confirmed=queue_head
+                event('queue.reuse',index=index,next=nxt)
+            else:
                 link.command('add_to_queue',uri=uris[nxt])
                 link.command('get_queue',limit=1)
                 event('queue.lookahead',index=index,next=nxt)

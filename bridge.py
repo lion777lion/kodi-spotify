@@ -7,7 +7,9 @@ import threading
 import time
 from http.server import BaseHTTPRequestHandler,ThreadingHTTPServer
 from cable import capture, BLOCK
-from cable import wav
+from cable import wav, caf
+from shared import container, mime
+import math
 import select
 
 def interrupt(sock):
@@ -16,6 +18,30 @@ def interrupt(sock):
             sock.shutdown(socket.SHUT_RDWR)
         except OSError:
             pass
+
+class Levels:
+    """Meter the primary outgoing PCM stream. Samples pass through unchanged."""
+    def __init__(self,index):
+        self.index=index
+        self.samples=self.power=self.peak=self.clipped=self.windows=0
+
+    def add(self,data):
+        samples=memoryview(data).cast('h')
+        if not samples:
+            return
+        self.peak=max(self.peak,max(samples),-min(samples))
+        self.power+=sum(v*v for v in samples)
+        self.samples+=len(samples)
+        if self.peak>=32767:
+            self.clipped+=sum(v in (-32768,32767) for v in samples)
+        if self.samples>=96000:
+            self.windows+=1
+            if self.windows<=5 or self.windows%10==0 or self.clipped:
+                def db(x):
+                    return round(20*math.log10(x/32768),1) if x else 'silence'
+                event('pcm.level',index=self.index,second=self.windows,peak_dbfs=db(self.peak),
+                      rms_dbfs=db(math.sqrt(self.power/self.samples)),full_scale=self.clipped)
+            self.samples=self.power=self.peak=self.clipped=0
 
 class Stream(BaseHTTPRequestHandler):
     def log_message(self,*args):
@@ -26,7 +52,7 @@ class Stream(BaseHTTPRequestHandler):
             self.send_error(404)
             return
         self.send_response(200)
-        self.send_header('Content-Type','audio/wav')
+        self.send_header('Content-Type',mime(self.path))
         self.send_header('Accept-Ranges','none')
         self.send_header('Cache-Control','no-store')
         self.send_header('Connection','close')
@@ -43,7 +69,7 @@ class Stream(BaseHTTPRequestHandler):
             if not self.do_HEAD():
                 return
             sock.settimeout(1)
-            self.wfile.write(wav())
+            self.wfile.write(s.header)
             s.attach(path,sock)
             limit=started+12
             while path!=s.active:
@@ -63,6 +89,7 @@ class Stream(BaseHTTPRequestHandler):
                 s.ready=path
                 s.cursor=None
             event('http.ready',index=s.paths.index(path),buffered=s.sequence-last)
+            meter=Levels(s.paths.index(path))
             while not s.done.is_set():
                 packet=s.next_block(path,sock,last)
                 if packet is None:
@@ -70,12 +97,14 @@ class Stream(BaseHTTPRequestHandler):
                 if select.select([sock],[],[],0)[0] and not sock.recv(1,socket.MSG_PEEK):
                     return
                 last,data=packet
-                if not data or s.paused:
+                if not data or s.paused or last<=s.floor:
                     continue
                 if not s.signal and any(abs(x)>32 for x in memoryview(data).cast('h')):
                     s.signal=True
                     event('capture.signal',index=s.paths.index(path))
                 self.wfile.write(data)
+                if s.primary.get(path) is sock:
+                    meter.add(data)
                 sent+=len(data)
                 if sent==len(data) or sent//192000!=(sent-len(data))//192000 and sent<=960000:
                     event('http.progress',index=s.paths.index(path),pcm_bytes=sent,elapsed_ms=elapsed(started))
@@ -105,10 +134,13 @@ class Bridge(ThreadingHTTPServer):
         self.handoff=None
         self.cursor=None
         self.paused=False
-        self.paths=['/'+secrets.token_urlsafe(24)+'.wav' for _ in range(count)]
+        self.floor=0
+        self.format=container()
+        self.header=caf() if self.format=='caf' else wav()
+        self.paths=['/'+secrets.token_urlsafe(24)+'.'+self.format for _ in range(count)]
         super().__init__(('127.0.0.1',0),handler)
         self.urls=['http://127.0.0.1:%s%s'%(self.server_port,p) for p in self.paths]
-        event('bridge.start',tracks=count)
+        event('bridge.start',tracks=count,format=self.format)
         self.workers=[]
         for target in (self.serve,self.record):
             t=threading.Thread(target=target,daemon=True)
@@ -198,11 +230,25 @@ class Bridge(ThreadingHTTPServer):
             self.ready=None
             self.cursor=cursor
             self.boundary=None
-            self.signal=self.paused=False
+            self.signal=False
+            self.paused=cursor is None
+            self.floor=cursor if cursor is not None else self.sequence
             self.cv.notify_all()
         for sock in old:
             interrupt(sock)
         event('bridge.active',index=self.paths.index(path) if path else -1)
+
+    def hold(self):
+        with self.cv:
+            self.paused=True
+            self.floor=self.sequence
+            self.cv.notify_all()
+
+    def release(self,marker):
+        with self.cv:
+            self.floor=max(self.floor,marker)
+            self.paused=False
+            self.cv.notify_all()
 
     def record(self):
         try:
@@ -224,12 +270,15 @@ class Bridge(ThreadingHTTPServer):
 
     def next_block(self,path,sock,last):
         with self.cv:
-            self.cv.wait_for(lambda:self.done.is_set() or self.ended==path or self.sequence>last
+            self.cv.wait_for(lambda:self.done.is_set() or self.ended==path or (not self.paused and self.sequence>max(last,self.floor))
                              or sock not in self.readers.get(path,()) or self.active!=path,.2)
             if self.done.is_set() or sock not in self.readers.get(path,()) or self.active!=path:
                 return None
             if self.ended==path:
                 return None
+            if self.paused:
+                return last,None
+            last=max(last,self.floor)
             if self.sequence<=last:
                 return last,None
             if self.boundary is not None and last>=self.boundary:

@@ -78,10 +78,16 @@ def error(code):
     return ('This Soloist build has expired. Update Soloist.' if code == 10 else
             'Soloist exit code %s. Check the key, pairing and track availability.' % code)
 
+def container():
+    return 'wav' if read('container')==b'wav' else 'caf'
+
+def mime(path):
+    return 'audio/x-caf' if path.endswith('.caf') else 'audio/wav'
+
 def audio_item(path,row):
     import xbmcgui
     item=xbmcgui.ListItem(label=row[1],label2=row[2],path=path)
-    item.setMimeType('audio/wav')
+    item.setMimeType(mime(path))
     item.setContentLookup(False)
     item.setProperty('IsInternetStream','true')
     item.setProperty('IsPlayable','true')
@@ -98,7 +104,7 @@ def session_url(window,rows,index):
         if ids!=[row[0] for row in rows] or len(ids)!=len(urls):
             return ''
         path=urls[index]
-        if re.fullmatch(r'http://127\.0\.0\.1:[0-9]+/[A-Za-z0-9_-]+\.wav',path):
+        if re.fullmatch(r'http://127\.0\.0\.1:[0-9]+/[A-Za-z0-9_-]+\.(?:wav|caf)',path):
             return path
     except (ValueError,TypeError,IndexError):
         pass
