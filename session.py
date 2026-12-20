@@ -58,6 +58,8 @@ class Session:
         self.inbox=queue.Queue()
         self.outbox=queue.Queue()
         self.done=threading.Event()
+        self.closing=threading.Event()
+        self.flushed=threading.Event()
         self.worker=threading.Thread(target=self.run,daemon=True)
         self.worker.start()
 
@@ -66,6 +68,10 @@ class Session:
         self.outbox.put(dict(type='command',command=name,**kw))
 
     def close(self):
+        if getattr(self.proc,'reused',False) and self.worker.is_alive():
+            self.closing.set()
+            self.command('pause')
+            self.flushed.wait(.25)
         self.done.set()
         self.worker.join(.25)
 
@@ -85,6 +91,8 @@ class Session:
                     if pid.isdigit() and pid!=str(self.proc.pid).encode():
                         continue
                     port=int(read('data/ws.port'))
+                    if getattr(self.proc,'reused',False) and (port!=self.proc.port or not pid.isdigit()):
+                        continue
                     if not 0<port<65536:
                         continue
                     sock=connect(port)
@@ -105,7 +113,15 @@ class Session:
         message=bytearray()
         while not self.done.is_set():
             while not self.outbox.empty():
-                send(sock,json.dumps(self.outbox.get_nowait()).encode())
+                cmd=self.outbox.get_nowait()
+                stamp=int(time.time()*1000)
+                marker=self.stream.sequence
+                send(sock,json.dumps(cmd).encode())
+                event('soloist.sent',cmd=cmd['command'],block=marker)
+                if cmd['command']=='play' and 'uri' not in cmd:
+                    self.inbox.put((dict(type='resume_sent',timestamp_ms=stamp),marker))
+                if cmd['command']=='pause' and self.closing.is_set():
+                    self.flushed.set()
             if not select.select([sock],[],[],.04)[0]:
                 continue
             kind,n=receive(sock,2)

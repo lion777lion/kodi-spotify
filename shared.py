@@ -1,6 +1,5 @@
 import json
-from lionlog import event, failed, elapsed
-import time
+from lionlog import event, failed
 import os
 import re
 import ctypes as c
@@ -65,6 +64,11 @@ def playback_failure(window,msg):
 
 def launch(daemon=False):
     exe = read('exe').decode()
+    if daemon:
+        from instance import existing
+        proc = existing(exe, read)
+        if proc:
+            return proc
     key = protect(read('key.bin'), True).decode()
     args = [exe, '-n', 'Lion Kodi', '-k', key, '-D', os.path.join(ROOT,'data'),
             '-C', os.path.join(ROOT,'cache'), '-z', '512']
@@ -81,6 +85,9 @@ def launch(daemon=False):
     return proc
 
 def stop(proc):
+    if getattr(proc, 'reused', False):
+        proc.close()
+        return
     if proc and proc.poll() is not None:
         event('soloist.exit',pid=proc.pid,code=proc.returncode)
     if proc and proc.poll() is None:

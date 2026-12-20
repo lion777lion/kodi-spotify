@@ -1,4 +1,4 @@
-from lionlog import event, failed, elapsed
+from lionlog import event, failed
 import json
 import sys
 import time
@@ -6,10 +6,6 @@ import xbmc
 import xbmcgui as gui
 from shared import PROP, BLOCKED, playback_failure
 from queueplayer import play_page
-
-def notify(text):
-    event('service.notification',kind='timeout' if 'did not' in text else 'playback')
-    gui.Dialog().notification('Lion Stream',text,time=6000)
 
 class Observer(xbmc.Monitor):
     stopped_at=0.0
@@ -63,7 +59,7 @@ if sys.platform=='win32':
                     win.setProperty(reply,'Playback stopped.')
                     event('service.suppressed')
                     continue
-                play_page(request,win,mon,notify)
+                play_page(request,win,mon)
             except Exception as exc:
                 failed('service.failure',exc)
                 msg='CABLE Output was not found.' if isinstance(exc,LookupError) else 'Playback failed (%s).'%type(exc).__name__

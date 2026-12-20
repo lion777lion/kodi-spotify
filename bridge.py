@@ -1,5 +1,5 @@
-from lionlog import event, failed, elapsed
 """One WinMM capture per queue. No socket or process I/O under the state lock."""
+from lionlog import event, failed, elapsed
 import collections
 import secrets
 import socket
@@ -9,7 +9,7 @@ from http.server import BaseHTTPRequestHandler,ThreadingHTTPServer
 from cable import capture, BLOCK
 from cable import wav, caf
 from shared import container, mime
-import math
+from pcm_levels import Levels
 import select
 
 def interrupt(sock):
@@ -18,30 +18,6 @@ def interrupt(sock):
             sock.shutdown(socket.SHUT_RDWR)
         except OSError:
             pass
-
-class Levels:
-    """Meter the primary outgoing PCM stream. Samples pass through unchanged."""
-    def __init__(self,index):
-        self.index=index
-        self.samples=self.power=self.peak=self.clipped=self.windows=0
-
-    def add(self,data):
-        samples=memoryview(data).cast('h')
-        if not samples:
-            return
-        self.peak=max(self.peak,max(samples),-min(samples))
-        self.power+=sum(v*v for v in samples)
-        self.samples+=len(samples)
-        if self.peak>=32767:
-            self.clipped+=sum(v in (-32768,32767) for v in samples)
-        if self.samples>=96000:
-            self.windows+=1
-            if self.windows<=5 or self.windows%10==0 or self.clipped:
-                def db(x):
-                    return round(20*math.log10(x/32768),1) if x else 'silence'
-                event('pcm.level',index=self.index,second=self.windows,peak_dbfs=db(self.peak),
-                      rms_dbfs=db(math.sqrt(self.power/self.samples)),full_scale=self.clipped)
-            self.samples=self.power=self.peak=self.clipped=0
 
 class Stream(BaseHTTPRequestHandler):
     def log_message(self,*args):
@@ -104,7 +80,7 @@ class Stream(BaseHTTPRequestHandler):
                     event('capture.signal',index=s.paths.index(path))
                 self.wfile.write(data)
                 if s.primary.get(path) is sock:
-                    meter.add(data)
+                    meter.add(data,last)
                 sent+=len(data)
                 if sent==len(data) or sent//192000!=(sent-len(data))//192000 and sent<=960000:
                     event('http.progress',index=s.paths.index(path),pcm_bytes=sent,elapsed_ms=elapsed(started))
@@ -128,12 +104,13 @@ class Bridge(ThreadingHTTPServer):
         self.sequence=0
         self.signal=False
         self.active=self.ready=self.failure=None
-        self.warning=None
         self.boundary=None
         self.ended=None
         self.handoff=None
         self.cursor=None
         self.paused=False
+        self.floor=0
+        self.meter=None
         self.format=container()
         self.header=caf() if self.format=='caf' else wav()
         self.paths=['/'+secrets.token_urlsafe(24)+'.'+self.format for _ in range(count)]
@@ -153,7 +130,6 @@ class Bridge(ThreadingHTTPServer):
     def handle_error(self,request,client_address):
         if not self.done.is_set():
             event('http.error')
-            self.warning='Local audio connection closed unexpectedly.'
 
     def get_request(self):
         sock,addr=super().get_request()
@@ -230,10 +206,23 @@ class Bridge(ThreadingHTTPServer):
             self.cursor=cursor
             self.boundary=None
             self.signal=self.paused=False
+            self.floor=0
+            self.meter=None
             self.cv.notify_all()
         for sock in old:
             interrupt(sock)
         event('bridge.active',index=self.paths.index(path) if path else -1)
+
+    def hold(self,index=None):
+        with self.cv:
+            self.paused=True
+            self.meter=Levels(index,True) if index is not None else None
+
+    def release(self,marker):
+        with self.cv:
+            self.floor=marker
+            self.paused=False
+            self.cv.notify_all()
 
     def record(self):
         try:
@@ -246,7 +235,10 @@ class Bridge(ThreadingHTTPServer):
                 with self.cv:
                     self.sequence+=1
                     self.frames.append((self.sequence,data))
+                    meter,held=self.meter,self.paused
                     self.cv.notify_all()
+                if meter and meter.windows<100:
+                    meter.add(data,self.sequence,held)
         except Exception as exc:
             failed('capture.failure',exc)
             self.failure=type(exc).__name__
@@ -255,13 +247,14 @@ class Bridge(ThreadingHTTPServer):
 
     def next_block(self,path,sock,last):
         with self.cv:
-            self.cv.wait_for(lambda:self.done.is_set() or self.ended==path or self.sequence>last
+            self.cv.wait_for(lambda:self.done.is_set() or self.ended==path or (not self.paused and self.sequence>last)
                              or sock not in self.readers.get(path,()) or self.active!=path,.2)
             if self.done.is_set() or sock not in self.readers.get(path,()) or self.active!=path:
                 return None
             if self.ended==path:
                 return None
-            if self.sequence<=last:
+            last=max(last,self.floor)
+            if self.paused or self.sequence<=last:
                 return last,None
             if self.boundary is not None and last>=self.boundary:
                 self.cv.wait(.05)
