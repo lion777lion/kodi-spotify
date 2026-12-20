@@ -29,9 +29,12 @@ def wav():
     return struct.pack('<4sI4s4sIHHIIHH4sI', b'RIFF',0xffffffff,b'WAVE',b'fmt ',16,
                        1,2,RATE,RATE*4,4,16,b'data',0xffffffff)
 
-def bxa():
-    # Packed Demux_BXA_FmtHeader. Live source, so only EOF ends the stream.
-    return struct.pack('<4sIIIIQ', b'BXA ', 1, 2, RATE, 16, 0)
+def live_packets(pcm):
+    """Short RIFF data chunks keep the WAV demuxer's initial packet scan bounded."""
+    if len(pcm)%4:
+        raise ValueError('Unaligned stereo PCM')
+    return b''.join(struct.pack('<4sI',b'data',len(chunk))+chunk
+                    for chunk in (pcm[i:i+1920] for i in range(0,len(pcm),1920)))
 
 def check(result):
     if result:

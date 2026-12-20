@@ -7,7 +7,7 @@ from urllib.parse import parse_qsl, urlencode
 import xbmc
 import xbmcgui as gui
 import xbmcplugin as plugin
-from shared import blocked,reset_failure,playback_failure,read,save,protect,launch,stop,error,track_id,container
+from shared import blocked,reset_failure,playback_failure,read,save,protect,launch,stop,error,track_id,engine
 from spotify_api import login,session,Problem
 from catalog import fetch
 from metadata import apply,details,names
@@ -29,7 +29,7 @@ home = [('liked','Liked Songs'),('playlists','Playlists'),('artists','Artists'),
         ('search','Search'),('settings','Settings')]
 controls = [('web','Sign in to Spotify Web API'),('setup','Configure Soloist'),
             ('pair','Pair with Spotify Connect'),('check','Check VB-CABLE'),
-            ('play','Play a track by link or URI'),('stop','Stop playback'),('format','Audio stream format'),('logpath','Show log location')]
+            ('play','Play a track by link or URI'),('stop','Stop playback'),('format','Playback engine'),('logpath','Show log location')]
 
 def url(view,**kwargs):
     return base+'?'+urlencode(dict(view=view,**kwargs))
@@ -60,7 +60,7 @@ def directory():
         if blocked():
             plugin.addDirectoryItem(handle,url('reseterror'),item('Reset playback error','settings'),False)
         for v,label in controls:
-            li=item(label,'settings',container().upper() if v=='format' else '')
+            li=item(label,'settings',engine() if v=='format' else '')
             if v=='play':
                 li.setProperty('IsPlayable','true')
             plugin.addDirectoryItem(handle,url(v),li,False)
@@ -122,11 +122,11 @@ def control():
         xbmc.executebuiltin('Container.Refresh')
         return
     if action=='format':
-        choice=dialog.select('Audio stream format for the next session',
-                             ['BXA (experimental, default)', 'WAV'],
-                             preselect=int(container()=='wav'))
+        choice=dialog.select('Playback engine for the next session',
+                             ['VideoPlayer (WAV, experimental)', 'PAPlayer (WAV)'],
+                             preselect=int(engine()=='PAPlayer'))
         if choice in (0,1):
-            save('format033',(b'bxa',b'wav')[choice])
+            save('engine035',(b'video',b'pa')[choice])
             xbmc.executebuiltin('Container.Refresh')
         return
     if action=='logpath':
@@ -236,7 +236,7 @@ def resolve():
     if 'error' in answer:
         raise Problem(answer['error'])
     path=answer['path']
-    if not path.startswith('http://127.0.0.1:') or not path.endswith(('.wav','.bxa')):
+    if not path.startswith('http://127.0.0.1:') or not path.endswith('.wav'):
         raise Problem('Invalid local stream address.')
     event('resolve.reuse' if answer.get('reuse') else 'resolve.response',index=index)
     return audio_item(path,rows[index])
