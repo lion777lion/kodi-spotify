@@ -1,5 +1,7 @@
 """Authenticated loopback control. HTTP workers never call the Kodi player."""
 import json
+import time
+import queue
 import secrets
 import threading
 from http.client import HTTPConnection, HTTPException
@@ -7,7 +9,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from shared import read, save
 from lionlog import event, failed
 
-ENDPOINT = 'control034.json'
+ENDPOINT = 'control041.json'
 LOCAL = '127.0.0.1'
 
 
@@ -19,7 +21,7 @@ def call(action, **data):
     conn = None
     try:
         port, token = json.loads(read(ENDPOINT))
-        conn = HTTPConnection(LOCAL, int(port), timeout=11 if action=='resolve' else 1.5)
+        conn = HTTPConnection(LOCAL, int(port), timeout=1.5)
         conn.request('POST', '/'+action, json.dumps(data).encode(),
                      {'Authorization': 'Bearer '+token, 'Content-Type': 'application/json'})
         response = conn.getresponse()
@@ -34,67 +36,68 @@ def call(action, **data):
             conn.close()
 
 
-class Request:
+class Room:
+    """One UI lease. No playback until a window has subscribed."""
     def __init__(self,index,rows):
-        self.index, self.rows = index, rows
-        self.ids = [row[0] for row in rows]
-        self.token = secrets.token_hex(6)
-        self.ready = threading.Event()
-        self.cancel = threading.Event()
-        self.urls = None
-        self.error = None
-
-    def publish(self,urls):
-        self.urls = urls
-        self.ready.set()
-
-    def reject(self,message):
-        self.error = message
-        self.ready.set()
-
-    def interrupt(self):
-        self.cancel.set()
-        self.ready.set()
+        self.rows=rows
+        self.index=index
+        self.ticket=secrets.token_hex(12)
+        self.commands=queue.Queue()
+        self.seen=time.monotonic()
+        self.claimed=False
+        self.closed=False
+        self.snapshot=None
 
 
 class Control:
     def __init__(self):
-        self.lock = threading.Lock()
-        self.current = self.pending = None
-        self.pages, self.albums = {}, {}
-        self.closed = False
-
-    def take(self):
-        with self.lock:
-            if self.pending is None:
-                return None
-            self.current, self.pending = self.pending, None
-            return self.current
-
-    def done(self,req):
-        with self.lock:
-            if self.current is req:
-                self.current = None
-            if not req.ready.is_set():
-                req.interrupt()
+        self.lock=threading.Lock()
+        self.room=None
+        self.pages,self.albums={},{}
+        self.closed=False
 
     def stop(self):
         with self.lock:
-            if self.current:
-                self.current.interrupt()
-            if self.pending:
-                self.pending.interrupt()
-                self.pending = None
+            if self.room:
+                self.room.closed=True
 
     def dispatch(self,action,data):
-        if action=='stop':
-            self.stop()
-            return True
         with self.lock:
             if self.closed:
                 return None
+            r=self.room
             if action=='busy':
-                return bool(self.current or self.pending)
+                return bool(r)
+            if action=='open':
+                rows,index=data['rows'],data['index']
+                if r or not 0<=index<len(rows)<=50:
+                    return None
+                self.room=Room(index,rows)
+                return self.room.ticket
+            if action=='stop':
+                if r:
+                    r.closed=True
+                return True
+            if action in ('attach','poll','command','leave'):
+                if not r or r.ticket!=data.get('ticket') or r.closed:
+                    return None
+                if action=='attach':
+                    if r.claimed:return None
+                    r.claimed=True
+                    r.seen=time.monotonic()
+                    return True
+                if action=='leave':
+                    r.closed=True
+                    return True
+                if not r.claimed:return None
+                r.seen=time.monotonic()
+                if action=='poll':
+                    return r.snapshot or {}
+                cmd=data['cmd']
+                if cmd not in ('play_pause','stop','previous','next','shuffle','repeat','play_item'):
+                    raise ValueError()
+                r.commands.put((cmd,data.get('key')))
+                return True
             if action=='store':
                 for key,value in data.get('albums',{}).items():
                     self.albums[key]=value
@@ -111,28 +114,7 @@ class Control:
                 return self.pages.get(data['slot'],[])
             if action=='album':
                 return self.albums.get(data['key'],{})
-            if action!='resolve':
-                raise ValueError()
-            rows,index=data['rows'],data['index']
-            if not 0<=index<len(rows)<=50:
-                raise ValueError()
-            ids=[row[0] for row in rows]
-            req=self.pending or self.current
-            reuse=bool(req and not req.cancel.is_set() and req.ids==ids and req.urls)
-            if not reuse:
-                for old in (self.pending,self.current):
-                    if old:
-                        old.interrupt()
-                req=self.pending=Request(index,rows)
-        # Never hold the routing lock while the main service starts Soloist.
-        if not req.ready.wait(9.8):
-            req.interrupt()
-            return {'error':'No response from the playback service.'}
-        if req.cancel.is_set():
-            return {}
-        if req.error:
-            return {'error':req.error}
-        return {'path':req.urls[index], 'reuse':reuse}
+            raise ValueError()
 
 
 class Handler(BaseHTTPRequestHandler):

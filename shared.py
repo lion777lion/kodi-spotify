@@ -44,25 +44,6 @@ def protect(data, decrypt=False):
     finally:
         c.windll.kernel32.LocalFree(c.c_void_p(dst.data))
 
-def blocked():
-    return read('playback.failed')==b'1'
-
-def reset_failure():
-    save('playback.failed',b'0')
-
-def playback_failure(msg):
-    if blocked():
-        return
-    save('playback.failed',b'1')
-    event('playback.blocked')
-    import xbmc
-    import xbmcgui
-    try:
-        xbmc.executebuiltin('PlayerControl(Stop)',False)
-    except Exception as exc:
-        failed('playback.stop_error',exc)
-    xbmcgui.Dialog().notification('Lion Stream',msg+' Settings > Reset playback error',time=6500)
-
 class Soloist:
     """One owned process per pairing or playback session, never per track."""
     def __init__(self, spawn, release):
@@ -88,14 +69,15 @@ def launch(daemon=False):
         from instance import existing
         proc = existing(exe, read)
         if proc:
-            return proc
+            proc.close()
+            raise RuntimeError('Soloist is already running for this profile. Close it and retry.')
     key = protect(read('key.bin'), True).decode()
     args = [exe, '-n', 'Lion Kodi', '-k', key, '-D', os.path.join(ROOT,'data'),
             '-C', os.path.join(ROOT,'cache'), '-z', str(cache_size())]
-    endpoint=setting('endpoint').strip()
+    endpoint=setting('direct_endpoint').strip()
     if daemon and endpoint:
         args.extend(['--audio-device',endpoint])
-    args += ['--verbose','--ws','127.0.0.1:0','--initial-volume','100'] if daemon else ['--pair']
+    args += ['--verbose','--ws','127.0.0.1:0'] if daemon else ['--pair']
     from diagnostics import diagnostics
     event('soloist.launch',mode='session' if daemon else 'pair',cache_mb=cache_size(),
           pid_file=os.path.isfile(os.path.join(ROOT,'data','soloist.pid')),
@@ -141,14 +123,3 @@ def error(code):
     return ('This Soloist build has expired. Update Soloist.' if code == 10 else
             'Soloist exited (code %s). See lionstream.log.' % code)
 
-def configure_audio(item):
-    item.setContentLookup(False)
-    item.setProperty('IsPlayable','true')
-
-def audio_item(path,row):
-    import xbmcgui
-    item=xbmcgui.ListItem(label=row[1],label2=row[2],path=path)
-    configure_audio(item)
-    from metadata import apply
-    apply(item,row)
-    return item

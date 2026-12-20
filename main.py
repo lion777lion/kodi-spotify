@@ -7,7 +7,7 @@ from urllib.parse import parse_qsl, urlencode
 import xbmc
 import xbmcgui as gui
 import xbmcplugin as plugin
-from shared import Soloist,blocked,reset_failure,playback_failure,read,save,protect,launch,stop,error,track_id
+from shared import Soloist,read,save,protect,launch,stop,error,track_id
 from spotify_api import login,session,Problem
 from catalog import fetch
 from metadata import apply,details,names
@@ -28,7 +28,7 @@ home = [('liked','Liked Songs'),('playlists','Playlists'),('artists','Artists'),
         ('albums','Albums'),('made','Made For You'),('recent','Recently Played'),
         ('search','Search'),('settings','Settings')]
 controls = [('web','Sign in to Spotify Web API'),('setup','Configure Soloist'),
-            ('pair','Pair with Spotify Connect'),('check','Check VB-CABLE'),
+            ('pair','Pair with Spotify Connect'),
             ('play','Play a track by link or URI'),('stop','Stop playback'),('options','Playback settings'),('logpath','Show log location')]
 
 def url(view,**kwargs):
@@ -57,12 +57,8 @@ def directory():
             folder(view,label)
         return
     if action=='settings':
-        if blocked():
-            plugin.addDirectoryItem(handle,url('reseterror'),item('Reset playback error','settings'),False)
         for v,label in controls:
             li=item(label,'settings')
-            if v=='play':
-                li.setProperty('IsPlayable','true')
             plugin.addDirectoryItem(handle,url(v),li,False)
         return
     if action=='search':
@@ -104,7 +100,6 @@ def directory():
             apply(li,(tid,name,sub,meta))
         if kind=='track':
             apply(li,tracks[index])
-            li.setProperty('IsPlayable','true')
             link=url('start',slot=slot,index=index,key=tid)
         else:
             link=url(kind,key=tid)
@@ -115,12 +110,6 @@ def directory():
         dialog.ok(title,'No saved Spotify playlists found.' if action=='made' else 'No available items.')
 
 def control():
-    if action=='reseterror':
-        reset_failure()
-        event('playback.unblocked')
-        dialog.notification(title,'Playback enabled. Select a track.',time=3000)
-        xbmc.executebuiltin('Container.Refresh')
-        return
     if action=='options':
         import xbmcaddon
         xbmcaddon.Addon().openSettings()
@@ -148,10 +137,6 @@ def control():
             progress.close()
         if ok:
             dialog.ok(title,'Signed in to Spotify Web API.')
-        return
-    if action=='check':
-        from cable import device
-        dialog.ok(title,device()[1]+' detected. Audio routing is checked during playback.')
         return
     if cache('busy',False):
         raise Problem('Stop playback first.')
@@ -191,10 +176,7 @@ def control():
         dialog.ok(title,'Pairing complete.' if code==0 else ('Pairing timed out.' if code is None else error(code)))
 
 def report(message):
-    if playable:
-        playback_failure(message)
-    else:
-        dialog.ok(title,message)
+    dialog.ok(title,message)
 
 def check_setup():
     if not read('key.bin') or not os.path.isfile(read('exe').decode()):
@@ -226,35 +208,28 @@ def resolve():
             rows[index]=[rows[index][0],t['name'],names(t),details(t)]
         except (Problem,KeyError,ValueError):
             pass
-    from shared import audio_item
-    event('resolve.request',index=index,size=len(rows))
-    answer=call('resolve',index=index,rows=rows)
-    if not answer:
-        return None
-    if 'error' in answer:
-        raise Problem(answer['error'])
-    path=answer['path']
-    from native_pcm import slot_path
-    if path!=slot_path(index):
-        raise Problem('Invalid Lion PCM slot. Restart Kodi.')
-    event('resolve.reuse' if answer.get('reuse') else 'resolve.response',index=index)
-    return audio_item(path,rows[index])
+    import xbmcaddon
+    import xbmcvfs
+    if xbmc.getSkinDir()!='skin.lion.material' or not xbmcvfs.exists('special://skin/xml/LionStream.xml'):
+        raise Problem('Install and activate Lion Material with the Lion Stream window.')
+    if xbmc.Player().isPlaying():
+        raise Problem('Stop Kodi playback before starting Lion Stream.')
+    path=xbmcvfs.translatePath(xbmcaddon.Addon('plugin.audio.lionstream').getAddonInfo('path'))
+    script=os.path.join(path,'player_ui.py')
+    ticket=call('open',rows=rows,index=index)
+    if not ticket:
+        raise Problem('The player is already open or closing.')
+    xbmc.executebuiltin('RunScript("%s",%s)'%(script.replace('\\','/'),ticket),False)
 
-playable=action in ('play','start')
-listing=action not in dict(controls) and action!='reseterror' and not playable
+opening=action in ('play','start')
+listing=action not in dict(controls) and not opening
 success=False
-resolved=None
 started=time.monotonic()
 views={'home','liked','playlists','artists','albums','made','recent','search','results','artist','album','playlist','start','settings'}|set(dict(controls))
 event('ui.open',action=action if action in views else 'unknown',offset=int(args['offset']) if args.get('offset','').isdigit() and len(args['offset'])<10 else 0)
 try:
-    if playable:
-        if blocked():
-            event('resolve.suppressed')
-        else:
-            result=resolve()
-            if result is not None:
-                resolved=result
+    if opening:
+        resolve()
     elif listing:
         success=directory() is not False
     else:
@@ -262,17 +237,10 @@ try:
 except (Problem,Unavailable) as exc:
     failed('ui.problem',exc)
     report(str(exc))
-except LookupError as exc:
-    failed('ui.lookup',exc)
-    report('CABLE Output was not found.' if action=='check' else 'Invalid response: '+type(exc).__name__)
 except Exception as exc:
     failed('ui.error',exc)
     report('Operation failed (%s).'%type(exc).__name__)
 finally:
-    event('ui.return',listing=listing,listed=success,resolved=resolved is not None,elapsed_ms=elapsed(started))
-    if playable:
-        event("resolve.enter")
-        plugin.setResolvedUrl(handle,resolved is not None,resolved if resolved is not None else gui.ListItem())
-        event("resolve.exit")
-    elif handle>=0:
+    event('ui.return',listing=listing,listed=success,elapsed_ms=elapsed(started))
+    if handle>=0:
         plugin.endOfDirectory(handle,succeeded=success,cacheToDisc=False)
