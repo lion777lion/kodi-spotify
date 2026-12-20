@@ -239,12 +239,13 @@ def resolve():
     if not path.startswith('http://127.0.0.1:') or not path.endswith('.wav'):
         raise Problem('Invalid local stream address.')
     event('resolve.reuse' if answer.get('reuse') else 'resolve.response',index=index)
-    return audio_item(path,rows[index])
+    return audio_item(path,rows[index]),answer.get('ticket')
 
 playable=action in ('play','start')
 listing=action not in dict(controls) and action!='reseterror' and not playable
 success=False
 resolved=None
+selection_ticket=None
 started=time.monotonic()
 views={'home','liked','playlists','artists','albums','made','recent','search','results','artist','album','playlist','start','settings'}|set(dict(controls))
 event('ui.open',action=action if action in views else 'unknown',offset=int(args['offset']) if args.get('offset','').isdigit() and len(args['offset'])<10 else 0)
@@ -253,7 +254,9 @@ try:
         if blocked():
             event('resolve.suppressed')
         else:
-            resolved=resolve()
+            result=resolve()
+            if result is not None:
+                resolved,selection_ticket=result
     elif listing:
         success=directory() is not False
     else:
@@ -273,5 +276,10 @@ finally:
         event("resolve.enter")
         plugin.setResolvedUrl(handle,resolved is not None,resolved if resolved is not None else gui.ListItem())
         event("resolve.exit")
+        if resolved is not None and selection_ticket:
+            try:
+                event('resolve.confirm',accepted=call('resolved',ticket=selection_ticket))
+            except Unavailable as exc:
+                failed('resolve.confirm_failed',exc)
     elif handle>=0:
         plugin.endOfDirectory(handle,succeeded=success,cacheToDisc=False)

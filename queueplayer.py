@@ -8,7 +8,7 @@ from session import Session
 from cable import device
 from playback_sync import Resume, Lookahead
 
-from play_order import window_slots, playback_index, extend_playlist
+from play_order import window_slots, ManualSwitch, extend_playlist, initial_modes
 
 def prepare_source(proc,stream,link,opened,watch,monitor,request,abort):
     """Wait for auth and a live capture before exposing any playback URL."""
@@ -50,7 +50,7 @@ def prepare_source(proc,stream,link,opened,watch,monitor,request,abort):
         return
     return True
 
-def play_page(request, monitor, player):
+def play_page(request, monitor):
     start, rows, token = request.index, request.rows, request.token
     if not 0 <= start < len(rows) <= 50 or not all(t and track_id(t)==t for t,*_ in rows):
         raise ValueError()
@@ -63,11 +63,10 @@ def play_page(request, monitor, player):
     watch=Watch()
     proc=link=None
     current=None
-    opened=time.monotonic()
-    initialized=len(rows)==1
+    opened=last_seen=time.monotonic()
     page_order=False
-    handled=None
-    one=wrap=random=False
+    manual=ManualSwitch()
+    modes=None
     report=check=0
     started=matched=playing=switching=paused=False
     actual=queued=boundary=idle=None
@@ -136,13 +135,13 @@ def play_page(request, monitor, player):
                 event('source.exit',code=code,elapsed_ms=elapsed(opened))
                 abort(error(code))
                 break
-            selection=request.selection
-            target,expires=selection
-            pending=selection!=handled and now<expires and target!=current
-            index,origin=playback_index(stream,target if pending else None,current,switching)
-            if index is not None and target==index:
-                handled=selection
-                pending=False
+            index,origin=manual.observe(request.selection,stream,current,switching,
+                                        monitor.prefetch,now)
+            if manual.waiting and index is None:
+                if manual.expired(now):
+                    event('queue.reader_timeout',index=manual.target)
+                    break
+                continue
             if index is None or (switching and index==current):
                 if switching and now>deadline:
                     event('queue.eof_timeout',index=current)
@@ -158,9 +157,14 @@ def play_page(request, monitor, player):
             if monitor.av_started>last_av:
                 last_av=monitor.av_started
                 stream.av_start(index,last_av)
-            if not initialized and not startup and not pending:
-                initialized=True
-                page_order=watch.call('playlist.initialize',extend_playlist,playlist,stream,index,rows,watch,audio_item)
+            # Exactly one snapshot after the first stable AVStart. Subsequent
+            # mode changes come from Player.OnPropertyChanged notifications.
+            if (modes is None and not startup and not switching and
+                    not manual.pending and not manual.waiting):
+                modes=watch.call('queue.initial_modes',initial_modes)
+                if len(rows)>1:
+                    page_order=watch.call('playlist.initialize',extend_playlist,
+                                          playlist,stream,index,rows,watch,audio_item)
             if index!=current:
                 adopt=switching and actual==uris[index] and boundary is not None
                 event('player.transition',previous=current,index=index,buffered=adopt,origin=origin)
@@ -182,6 +186,8 @@ def play_page(request, monitor, player):
                 current=index
                 started=matched=playing=adopt
                 switching=paused=False
+                manual.connected(index,now)
+                monitor.prefetch=False
                 idle=queued=boundary=None
                 deadline=now+25
                 check=0
@@ -189,7 +195,7 @@ def play_page(request, monitor, player):
                     actual=None
                 else:
                     link.command('get_state')
-            if now>deadline and (not matched or not stream.signal) and not paused:
+            if now>deadline and not paused and (not matched or not stream.signal or not playing):
                 abort('Playback timed out. Check Soloist, pairing and CABLE Output.')
                 break
             if skip and now>=skip_until:
@@ -297,19 +303,13 @@ def play_page(request, monitor, player):
                     deadline=now+10
                     stream.finish()
                 continue
-            if not playing and now>deadline:
-                abort('Soloist did not start playback.')
-                break
             if now<check and boundary is None and idle is None:
                 continue
             check=now+.75
-            # Never enumerate the native playlist or ask the player for its
-            # current file. Both can wait on Kodi while Kodi opens a stream.
-            if not pending and boundary is None and idle is None and not switching:
-                watch.mark('queue.modes')
-                one=xbmc.getCondVisibility('Playlist.IsRepeatOne')
-                wrap=xbmc.getCondVisibility('Playlist.IsRepeatAll')
-                random=xbmc.getCondVisibility('Playlist.IsRandom')
+            settings={**(modes or {}),**monitor.modes}
+            one=settings.get('repeat')=='one'
+            wrap=settings.get('repeat')=='all'
+            random=settings.get('shuffled',False)
             back,ahead=window_slots(len(rows),index,wrap) if page_order and not random else ([],[])
             nxt=index if one else (ahead[0] if ahead else None)
             if boundary is not None or (idle is not None and now-idle>.25):

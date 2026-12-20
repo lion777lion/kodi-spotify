@@ -17,6 +17,8 @@ class Observer(xbmc.Monitor):
     def begin(self):
         self.paused=False
         self.stopped_at=self.av_started=0.0
+        self.modes={}
+        self.prefetch=False
         self.busy=True
 
     def set_pause(self,value,origin):
@@ -27,7 +29,21 @@ class Observer(xbmc.Monitor):
     def onNotification(self,sender,method,data):
         if not self.busy:
             return
-        if method=='Player.OnStop':
+        if method=='Player.OnPropertyChanged':
+            try:
+                update=json.loads(data)
+                if update.get('player',{}).get('playerid')!=xbmc.PLAYLIST_MUSIC:
+                    return
+                props=update.get('property',{})
+                if not isinstance(props,dict):
+                    return
+            except (ValueError,TypeError,AttributeError):
+                return
+            if props.get('repeat') in ('one','all','off'):
+                self.modes['repeat']=props['repeat']
+            if isinstance(props.get('shuffled'),bool):
+                self.modes['shuffled']=props['shuffled']
+        elif method=='Player.OnStop':
             try:
                 ended=json.loads(data).get('end',False)
             except (ValueError,TypeError,AttributeError):
@@ -53,6 +69,11 @@ class PlaybackEvents(xbmc.Player):
         super().__init__()
         self.monitor=monitor
 
+    def onQueueNextItem(self):
+        if self.monitor.busy:
+            self.monitor.prefetch=True
+            event('kodi.prefetch')
+
     def onAVStarted(self):
         if self.monitor.busy:
             self.monitor.av_started=time.monotonic()
@@ -69,6 +90,7 @@ def run():
     start_session()
     event('service.start',python=sys.version_info.minor)
     monitor=Observer()
+    # Keep Kodi callbacks registered for the whole service lifetime.
     player=PlaybackEvents(monitor)
     server=Server()
     reset_failure()
@@ -83,7 +105,7 @@ def run():
                 if req.cancel.is_set() or blocked():
                     req.interrupt()
                     continue
-                play_page(req,monitor,player)
+                play_page(req,monitor)
             except Exception as exc:
                 failed('service.failure',exc)
                 msg='CABLE Output was not found.' if isinstance(exc,LookupError) else 'Playback failed (%s).'%type(exc).__name__
@@ -97,6 +119,7 @@ def run():
                 event('service.idle')
     finally:
         server.close()
+        del player
         event('service.exit')
 
 
