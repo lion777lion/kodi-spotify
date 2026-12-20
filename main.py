@@ -28,7 +28,7 @@ icons = dict(liked='DefaultMusicSongs.png',playlists='DefaultMusicPlaylists.png'
 home = [('liked','Liked Songs'),('playlists','Playlists'),('artists','Artists'),
         ('albums','Albums'),('recent','Recently Played'),
         ('search','Search'),('settings','Settings')]
-controls = [('web','Sign in to Spotify Web API'),('setup','Configure Soloist'),
+controls = [('import_config','Import configuration'),('web','Sign in to Spotify Web API'),('setup','Configure Soloist'),
             ('pair','Pair with Spotify Connect'),('update','Update Soloist'),
             ('play','Play a track by link or URI'),('stop','Stop playback'),('options','Playback settings'),('logpath','Show log location')]
 
@@ -151,6 +151,75 @@ def directory():
     if not entries and not nxt:
         dialog.ok(title,'No available items.')
 
+def sign_in(client):
+    progress=gui.DialogProgress()
+    progress.create(title,'Copy spotify-request.json from Downloads to the PC beside Spotify-Authorize.ps1. Run it there. Copy spotify-response.json back to Downloads. Keep this window open.')
+    mon=xbmc.Monitor()
+    def cancel(percent):
+        progress.update(percent)
+        return progress.iscanceled() or mon.abortRequested()
+    try:
+        ok=login(client,cancel)
+    finally:
+        progress.close()
+    if ok:
+        dialog.ok(title,'Signed in to Spotify Web API.')
+    return ok
+
+
+def setup_soloist(key=None):
+    from pi_runtime import install,configure,EXE
+    progress=gui.DialogProgress()
+    try:
+        progress.create(title,'Checking Soloist ARM64 and libatomic...')
+        if key is None or not EXE.exists():
+            install(xbmc.Monitor())
+        if key is not None:
+            configure(key)
+    except RuntimeError as exc:
+        raise Problem(str(exc))
+    finally:
+        progress.close()
+
+
+def pair_soloist():
+    check_setup()
+    if not dialog.yesno(title,'Pair now? This replaces the existing Spotify Connect session.'):
+        return
+    progress=gui.DialogProgress()
+    progress.create(title,'Select Lion Kodi in Spotify on the same local network.')
+    owner=Soloist(launch,stop)
+    try:
+        proc=owner.open()
+        monitor=xbmc.Monitor()
+        for i in range(900):
+            if proc.poll() is not None:
+                break
+            if progress.iscanceled() or monitor.waitForAbort(.2):
+                return
+            progress.update(i//9)
+        code=proc.poll()
+    finally:
+        try:
+            owner.close()
+        finally:
+            progress.close()
+    dialog.ok(title,'Pairing complete.' if code==0 else ('Pairing timed out.' if code is None else error(code)))
+
+
+def import_config():
+    from config_import import read_config
+    from pi_runtime import BASE
+    client,key=read_config()
+    if (BASE/'configured').exists() and not dialog.yesno(title,'Replace the saved Soloist API key with the key from Downloads?'):
+        return
+    setup_soloist(key)
+    save('client_id',client.encode('ascii'))
+    dialog.ok(title,'Configuration imported. Remove spotify-config.json from Downloads. Continue to sign in to Spotify Web API.')
+    if sign_in(client):
+        pair_soloist()
+
+
 def control():
     if action=='options':
         import xbmcaddon
@@ -164,64 +233,26 @@ def control():
         call('stop')
         return
     if action=='web':
-        client = dialog.input('Spotify Web API • Client ID',session().get('client','')).strip()
-        if not client:
-            return
-        progress=gui.DialogProgress()
-        progress.create(title,'Copy spotify-request.json from Downloads to the PC beside Spotify-Authorize.ps1. Run it there. Copy spotify-response.json back to Downloads. Keep this window open.')
-        mon=xbmc.Monitor()
-        def cancel(percent):
-            progress.update(percent)
-            return progress.iscanceled() or mon.abortRequested()
-        try:
-            ok=login(client,cancel)
-        finally:
-            progress.close()
-        if ok:
-            dialog.ok(title,'Signed in to Spotify Web API.')
+        client=read('client_id').decode('ascii') or session().get('client','')
+        client=dialog.input('Spotify Web API • Client ID',client).strip()
+        if client and sign_in(client):
+            save('client_id',client.encode('ascii'))
         return
     if cache('busy',False):
         raise Problem('Stop playback first.')
-    if action in ('setup','update'):
-        from pi_runtime import install,configure,EXE
-        if action=='setup':
-            key=dialog.input('Personal Soloist API key',type=gui.INPUT_ALPHANUM,option=gui.ALPHANUM_HIDE_INPUT).strip()
-            if not key:return
-        progress=gui.DialogProgress()
-        try:
-            progress.create(title,'Checking Soloist ARM64 and libatomic...')
-            if action=='update' or not EXE.exists():
-                install(xbmc.Monitor())
-            if action=='setup':
-                configure(key)
-        except RuntimeError as exc:
-            raise Problem(str(exc))
-        finally:
-            progress.close()
-        dialog.ok(title,'Soloist updated.' if action=='update' else 'Key saved. Pair with Spotify Connect next.')
+    if action=='import_config':
+        import_config()
+    elif action=='setup':
+        key=dialog.input('Personal Soloist API key',type=gui.INPUT_ALPHANUM,option=gui.ALPHANUM_HIDE_INPUT).strip()
+        if key:
+            setup_soloist(key)
+            dialog.ok(title,'Key saved. Pair with Spotify Connect next.')
+    elif action=='update':
+        setup_soloist()
+        dialog.ok(title,'Soloist updated.')
     elif action=='pair':
-        check_setup()
-        if not dialog.yesno(title,'Pair now? This replaces the existing Spotify Connect session.'):
-            return
-        progress=gui.DialogProgress()
-        progress.create(title,'Select Lion Kodi in Spotify on the same local network.')
-        owner=Soloist(launch,stop)
-        try:
-            proc=owner.open()
-            monitor=xbmc.Monitor()
-            for i in range(900):
-                if proc.poll() is not None:
-                    break
-                if progress.iscanceled() or monitor.waitForAbort(.2):
-                    return
-                progress.update(i//9)
-            code=proc.poll()
-        finally:
-            try:
-                owner.close()
-            finally:
-                progress.close()
-        dialog.ok(title,'Pairing complete.' if code==0 else ('Pairing timed out.' if code is None else error(code)))
+        pair_soloist()
+
 
 def report(message):
     dialog.ok(title,message)
