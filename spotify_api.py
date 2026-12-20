@@ -12,10 +12,10 @@ from urllib.error import HTTPError, URLError
 from shared import read, save, protect, track_id
 
 CALLBACK = 'http://127.0.0.1:43821/callback'
-SCOPE = 'user-library-read'
+SCOPE = 'user-library-read playlist-read-private playlist-read-collaborative user-follow-read user-read-recently-played'
 PAGE = 50
 AUTH = 'https://accounts.spotify.com/'
-LOGIN = 'Выполни «Войти в Spotify Web API» в главном меню Lion Stream.'
+LOGIN = 'Open Settings and select Sign in to Spotify Web API.'
 
 class Problem(Exception):
     pass
@@ -37,7 +37,7 @@ class Callback(BaseHTTPRequestHandler):
         self.send_header('Cache-Control','no-store')
         self.send_header('Referrer-Policy','no-referrer')
         self.end_headers()
-        self.wfile.write('Вернись в Kodi для проверки входа. Эту вкладку можно закрыть.'.encode())
+        self.wfile.write('Return to Kodi to check sign-in. You can close this tab.'.encode())
 
 class Receiver(HTTPServer):
     allow_reuse_address = False
@@ -50,13 +50,13 @@ class Receiver(HTTPServer):
 
 def login(client, cancel, launch_browser=None):
     if not re.fullmatch('[a-zA-Z0-9]{32}',client):
-        raise Problem('Проверь Client ID приложения Spotify, ожидается 32 символа.')
+        raise Problem('Enter the 32-character Client ID of your Spotify app.')
     verifier = secrets.token_urlsafe(64)
     challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).decode().rstrip('=')
     try:
         listener = Receiver(('127.0.0.1',43821),Callback)
     except OSError:
-        raise Problem('Не удалось открыть локальный порт 43821. Проверь, свободен ли он.')
+        raise Problem('Cannot open local port 43821. Check if another app is using it.')
     with listener as server:
         server.timeout = .25
         server.state = secrets.token_urlsafe(32)
@@ -69,12 +69,12 @@ def login(client, cancel, launch_browser=None):
         while server.result is None:
             elapsed = time.monotonic()-start
             if elapsed >= 180:
-                raise Problem('Время входа истекло. Проверь Redirect URI в Dashboard.')
+                raise Problem('Sign-in timed out. Check the redirect URI in your Spotify dashboard.')
             if cancel(int(elapsed/1.8)):
                 return False
             server.handle_request()
         if not server.result:
-            raise Problem('Доступ к медиатеке не предоставлен.')
+            raise Problem('Library access was denied.')
     exchange(client, grant_type='authorization_code',code=server.result,
              code_verifier=verifier, redirect_uri=CALLBACK)
     return True
@@ -86,12 +86,12 @@ def request(req):
     except HTTPError as exc:
         if exc.code == 429:
             delay = exc.headers.get('Retry-After','')
-            raise Problem('Лимит Spotify. '+('Повтори через '+delay+' с.' if delay.isdigit() else 'Повтори позже.'))
+            raise Problem('Spotify rate limit. '+('Try again in '+delay+' seconds.' if delay.isdigit() else 'Try again later.'))
         if exc.code == 403:
-            raise Problem('Spotify 403. Проверь доступ аккаунта к приложению и разрешение user-library-read.')
+            raise Problem('Spotify denied access (403). Check account permissions and sign in again under Settings.')
         raise
     except (OSError,URLError,ValueError):
-        raise Problem('Нет ответа Spotify. Проверь подключение и сертификаты Windows.')
+        raise Problem('No response from Spotify. Check the network and Windows certificates.')
 
 def exchange(client, **fields):
     req = Request(AUTH+'api/token',data=urlencode(dict(fields,client_id=client)).encode())
@@ -100,9 +100,9 @@ def exchange(client, **fields):
     except HTTPError as exc:
         raise Problem('Spotify OAuth HTTP %d. '%exc.code+LOGIN)
     refresh = result.get('refresh_token') or fields.get('refresh_token')
-    if not refresh or not result.get('access_token') or SCOPE not in result.get('scope',SCOPE).split():
+    if not refresh or not result.get('access_token') or 'user-library-read' not in result.get('scope',SCOPE).split():
         raise Problem(LOGIN)
-    data = dict(client=client,access=result['access_token'], refresh=refresh,
+    data = dict(client=client,scope=result.get('scope', SCOPE),access=result['access_token'], refresh=refresh,
                 until=time.time()+int(result.get('expires_in',3600))-90)
     save('web.bin',protect(json.dumps(data).encode()))
     return data
@@ -116,26 +116,18 @@ def session():
             pass
     return {}
 
-def liked(offset):
+def get(path, params, required=''):
     data = session()
-    if not data:
+    if not data or (required and required not in data.get('scope','user-library-read').split()):
         raise Problem(LOGIN)
-    url = 'https://api.spotify.com/v1/me/tracks?'+urlencode(dict(limit=PAGE,offset=offset))
+    url = 'https://api.spotify.com/v1/'+path+'?'+urlencode(params)
     for attempt in range(2):
         if attempt or time.time() >= data['until']:
             data = exchange(data['client'], grant_type='refresh_token',refresh_token=data['refresh'])
         try:
-            page = request(Request(url,headers={'Authorization':'Bearer '+data['access']}))
-            break
+            return request(Request(url,headers={'Authorization':'Bearer '+data['access']}))
         except HTTPError as exc:
+            if exc.code == 404 and path.startswith('playlists/'):
+                raise Problem('Spotify does not expose the tracks in this playlist through the Web API.')
             if exc.code != 401 or attempt:
                 raise Problem(LOGIN if exc.code == 401 else 'Spotify HTTP %s'%exc.code)
-    rows = []
-    for entry in page['items']:
-        t = (entry or {}).get('track') or {}
-        tid = track_id(t.get('id') or '')
-        if not tid or t.get('is_local') or t.get('is_playable') is False:
-            continue
-        artists = ', '.join(a.get('name','') for a in t.get('artists') or [])
-        rows.append((tid,' — '.join(filter(None,[artists,t.get('name') or tid]))))
-    return rows, bool(page.get('next'))

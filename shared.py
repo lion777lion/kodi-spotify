@@ -56,5 +56,18 @@ def stop(proc):
         proc.wait(timeout=5)
 
 def error(code):
-    return ('Обнови Soloist, срок сборки истёк.' if code == 10 else
-            'Soloist, код %s. Проверь ключ, сопряжение и доступность трека.' % code)
+    return ('This Soloist build has expired. Update Soloist.' if code == 10 else
+            'Soloist exit code %s. Check the key, pairing and track availability.' % code)
+
+def audio_item(path,row):
+    import xbmcgui
+    item=xbmcgui.ListItem(label=row[1],label2=row[2],path=path)
+    item.setMimeType('audio/wav')
+    item.setContentLookup(False)
+    item.setProperty('IsInternetStream','true')
+    item.setProperty('IsPlayable','true')
+    tag=item.getMusicInfoTag()
+    tag.setTitle(row[1])
+    if row[2]:
+        tag.setArtist(row[2])
+    return item
