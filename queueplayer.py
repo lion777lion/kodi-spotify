@@ -8,7 +8,7 @@ from session import Session
 from cable import device
 from playback_sync import Resume, Lookahead
 
-from play_order import slot_at, following, window_slots, playback_index, extend_playlist
+from play_order import window_slots, playback_index, extend_playlist
 
 def prepare_source(proc,stream,link,opened,watch,monitor,request,abort):
     """Wait for auth and a live capture before exposing any playback URL."""
@@ -65,6 +65,9 @@ def play_page(request, monitor, player):
     current=None
     opened=time.monotonic()
     initialized=len(rows)==1
+    page_order=False
+    handled=None
+    one=wrap=random=False
     report=check=0
     started=matched=playing=switching=paused=False
     actual=queued=boundary=idle=None
@@ -133,20 +136,19 @@ def play_page(request, monitor, player):
                 event('source.exit',code=code,elapsed_ms=elapsed(opened))
                 abort(error(code))
                 break
-            url=''
-            if not startup and len(stream.readers)>1 and not switching:
-                watch.mark('player.getPlayingFile')
-                try:
-                    url=watch.call('player.file',player.getPlayingFile).split('|')[0] if watch.call('player.active',player.isPlaying) else ''
-                except RuntimeError:
-                    pass
-            index,origin=playback_index(stream,url,current,switching)
+            selection=request.selection
+            target,expires=selection
+            pending=selection!=handled and now<expires and target!=current
+            index,origin=playback_index(stream,target if pending else None,current,switching)
+            if index is not None and target==index:
+                handled=selection
+                pending=False
             if index is None or (switching and index==current):
                 if switching and now>deadline:
                     event('queue.eof_timeout',index=current)
                     break
                 if current is not None and not switching and now-last_seen>1.5:
-                    event('player.left',other=bool(url))
+                    event('player.left')
                     break
                 if current is None and now>deadline:
                     event('queue.inactive')
@@ -156,9 +158,9 @@ def play_page(request, monitor, player):
             if monitor.av_started>last_av:
                 last_av=monitor.av_started
                 stream.av_start(index,last_av)
-            if not initialized and not startup:
+            if not initialized and not startup and not pending:
                 initialized=True
-                watch.call('playlist.initialize',extend_playlist,playlist,stream,index,rows,watch,audio_item)
+                page_order=watch.call('playlist.initialize',extend_playlist,playlist,stream,index,rows,watch,audio_item)
             if index!=current:
                 adopt=switching and actual==uris[index] and boundary is not None
                 event('player.transition',previous=current,index=index,buffered=adopt,origin=origin)
@@ -301,15 +303,15 @@ def play_page(request, monitor, player):
             if now<check and boundary is None and idle is None:
                 continue
             check=now+.75
-            watch.mark('playlist.next')
-            # Kodi can move its cursor ahead of the actual HTTP handoff.
-            # Retain the last confirmed neighbors until that handoff.
-            pos=watch.call('playlist.position',playlist.getposition)
-            if (boundary is None and idle is None and 0<=pos<watch.call("playlist.size",playlist.size)
-                    and watch.call("playlist.current",slot_at,playlist,stream.urls,rows,pos) not in (-1,index)):
-                continue
-            nxt=watch.call('playlist.following',following,playlist,stream.urls,index,rows)
-            one=nxt==index
+            # Never enumerate the native playlist or ask the player for its
+            # current file. Both can wait on Kodi while Kodi opens a stream.
+            if not pending and boundary is None and idle is None and not switching:
+                watch.mark('queue.modes')
+                one=xbmc.getCondVisibility('Playlist.IsRepeatOne')
+                wrap=xbmc.getCondVisibility('Playlist.IsRepeatAll')
+                random=xbmc.getCondVisibility('Playlist.IsRandom')
+            back,ahead=window_slots(len(rows),index,wrap) if page_order and not random else ([],[])
+            nxt=index if one else (ahead[0] if ahead else None)
             if boundary is not None or (idle is not None and now-idle>.25):
                 if not stream.signal:
                     abort('Soloist switched tracks without audio. Check CABLE Output.')
@@ -325,7 +327,7 @@ def play_page(request, monitor, player):
                     # Never synchronously ask Kodi to resolve its own next item.
                     event('queue.eof',index=index,next=nxt)
                     switching=True
-                    deadline=now+(10 if nxt is not None else 1)
+                    deadline=now+(10 if nxt is not None or random or not page_order else 1)
                     if nxt is not None and nxt>=0 and actual==uris[nxt] and boundary is not None:
                         stream.finish(stream.paths[nxt],boundary)
                     else:
@@ -341,9 +343,6 @@ def play_page(request, monitor, player):
                 link.command('set_repeat_track',enabled=one)
                 repeat=one
             if not one:
-                back,ahead=watch.call('playlist.neighbors',window_slots,playlist,stream.urls,rows,index)
-                if ahead[:1]!=[nxt]:
-                    ahead=[nxt] if nxt is not None and nxt>=0 else []
                 if ahead and uris[ahead[0]]==uris[index]:
                     ahead=[]
                 look.plan(back,ahead,uris,now)

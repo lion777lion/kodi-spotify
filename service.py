@@ -3,7 +3,7 @@ import json
 import sys
 import time
 import xbmc
-from lionlog import event, failed
+from lionlog import event, failed, start_session
 from shared import blocked, reset_failure, playback_failure
 from local_control import Server
 from queueplayer import play_page
@@ -66,6 +66,7 @@ class PlaybackEvents(xbmc.Player):
 
 
 def run():
+    start_session()
     event('service.start',python=sys.version_info.minor)
     monitor=Observer()
     player=PlaybackEvents(monitor)

@@ -2,6 +2,7 @@
 import json
 import secrets
 import threading
+import time
 from http.client import HTTPConnection, HTTPException
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from shared import read, save
@@ -42,6 +43,7 @@ class Request:
         self.ready = threading.Event()
         self.cancel = threading.Event()
         self.urls = None
+        self.selection = (None, 0.0)
         self.error = None
 
     def publish(self,urls):
@@ -119,7 +121,10 @@ class Control:
             ids=[row[0] for row in rows]
             req=self.pending or self.current
             reuse=bool(req and not req.cancel.is_set() and req.ids==ids and req.urls)
-            if not reuse:
+            if reuse:
+                # A resolver can be called for a probe. Never start audio here.
+                req.selection=(index,time.monotonic()+10)
+            else:
                 for old in (self.pending,self.current):
                     if old:
                         old.interrupt()

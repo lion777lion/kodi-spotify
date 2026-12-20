@@ -8,12 +8,22 @@ import xbmc
 import xbmcaddon
 import xbmcvfs
 
-VERSION='0.3.6'
+VERSION='0.3.7'
 BASE=xbmcvfs.translatePath(xbmcaddon.Addon('plugin.audio.lionstream').getAddonInfo('profile'))
 PATH=os.path.join(BASE,'lionstream.log')
 RUN=secrets.token_hex(3)
 owner=threading.get_ident()
 lock=threading.Lock()
+
+def start_session():
+    """Only the persistent service owns the log's lifetime."""
+    try:
+        with lock:
+            os.makedirs(BASE,exist_ok=True)
+            with open(PATH,'wb'):
+                pass
+    except OSError as exc:
+        failed('log.reset_failed',exc)
 
 def elapsed(start):
     return int(1000*(time.monotonic()-start))
