@@ -1,3 +1,4 @@
+import json
 from lionlog import event, failed, elapsed
 import time
 import os
@@ -88,3 +89,17 @@ def audio_item(path,row):
     apply(item,row)
     return item
 
+
+def session_url(window,rows,index):
+    # A resolver can run while Kodi is waiting on the service thread.
+    # Return the already published endpoint without making a service request.
+    try:
+        ids,urls=json.loads(window.getProperty(PROP+'.routes') or 'null')
+        if ids!=[row[0] for row in rows] or len(ids)!=len(urls):
+            return ''
+        path=urls[index]
+        if re.fullmatch(r'http://127\.0\.0\.1:[0-9]+/[A-Za-z0-9_-]+\.wav',path):
+            return path
+    except (ValueError,TypeError,IndexError):
+        pass
+    return ''

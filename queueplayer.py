@@ -1,5 +1,6 @@
 """Kodi owns playlist order. Soloist owns the playback cache and one lookahead."""
 import json
+from urllib.parse import urlsplit, parse_qs
 import time
 import xbmc
 from lionlog import Watch, event, elapsed
@@ -8,7 +9,7 @@ from bridge import Bridge, Stream
 from session import Session
 from cable import device
 
-def following(playlist,urls,index):
+def following(playlist,urls,index,rows):
     if xbmc.getCondVisibility('Playlist.IsRepeatOne'):
         return index
     pos=playlist.getposition()
@@ -23,10 +24,18 @@ def following(playlist,urls,index):
         path=playlist[(pos+1)%size].getPath().split('|')[0]
         if path in urls:
             return urls.index(path)
-        # The initially resolved item can retain the original plugin URL.
-        if path.startswith('plugin://plugin.audio.lionstream/'):
-            return -1
-    except (RuntimeError,IndexError,AttributeError):
+        parsed=urlsplit(path)
+        if parsed.scheme=='plugin' and parsed.netloc=='plugin.audio.lionstream':
+            fields=parse_qs(parsed.query)
+            if fields.get('view')==['start']:
+                tid=fields.get('key',[''])[0]
+                slot=int(fields.get('index',['-1'])[0])
+                if 0<=slot<len(rows) and rows[slot][0]==tid:
+                    return slot
+                matches=[i for i,row in enumerate(rows) if row[0]==tid]
+                if len(matches)==1:
+                    return matches[0]
+    except (RuntimeError,IndexError,AttributeError,ValueError,TypeError):
         pass
     return -1
 
@@ -59,6 +68,7 @@ def play_page(request, window, monitor, notify):
     try:
         reply=PROP+'.response.'+token
         stream.activate(stream.paths[start])
+        window.setProperty(PROP+'.routes',json.dumps([[r[0] for r in rows],stream.urls]))
         window.setProperty(reply+'.sent','1')
         window.setProperty(reply,stream.urls[start])
         event('queue.resolved',index=start)
@@ -70,7 +80,8 @@ def play_page(request, window, monitor, notify):
                 event('queue.interrupted')
                 break
             stopped=monitor.stopped_at
-            if stopped>=opened and now-stopped>=.15:
+            if stopped>=opened and now-stopped>=.6 and not any(
+                    p!=stream.active for p in tuple(stream.readers)):
                 event('queue.stop_received',index=current)
                 break
             if stream.failure:
@@ -92,9 +103,13 @@ def play_page(request, window, monitor, notify):
                 url=player.getPlayingFile().split('|')[0] if player.isPlaying() else ''
             except RuntimeError:
                 url=''
+            if switching and now>deadline:
+                event('queue.eof_timeout')
+                break
             if url not in stream.urls:
                 if current is not None and not switching:
-                    if url or now-last_seen>1.5:
+                    waiting=any(p!=stream.active for p in tuple(stream.readers))
+                    if url or now-last_seen>(8 if waiting else 1.5):
                         event('player.left',other=bool(url))
                         break
                 if now>deadline and (current is None or switching):
@@ -128,6 +143,9 @@ def play_page(request, window, monitor, notify):
             if index!=current:
                 adopt=switching and actual==uris[index] and boundary is not None
                 event('player.transition',previous=current,index=index,buffered=adopt)
+                opened=now
+                if current is not None and not switching and started and not paused:
+                    link.command('pause')
                 stream.activate(stream.paths[index],boundary if adopt else None)
                 current=index
                 started=matched=playing=adopt
@@ -139,9 +157,10 @@ def play_page(request, window, monitor, notify):
                     actual=None
                 else:
                     link.command('get_state')
-            if now>deadline and (switching or not matched or not stream.signal) and not paused:
-                abort('Kodi did not advance to the next track.' if switching else
-                      'Playback timed out. Check Soloist, pairing and CABLE Output.')
+            if switching:
+                continue
+            if now>deadline and (not matched or not stream.signal) and not paused:
+                abort('Playback timed out. Check Soloist, pairing and CABLE Output.')
                 break
             if not link:
                 continue
@@ -219,7 +238,7 @@ def play_page(request, window, monitor, notify):
                 continue
             check=now+.75
             watch.mark('playlist.next')
-            nxt=following(playlist,stream.urls,index)
+            nxt=following(playlist,stream.urls,index,rows)
             one=nxt==index
             if boundary is not None or (idle is not None and now-idle>.25):
                 if not stream.signal:
@@ -231,15 +250,19 @@ def play_page(request, window, monitor, notify):
                     matched=playing=False
                     deadline=now+25
                     event('queue.repeat',index=index)
-                elif nxt is None:
-                    event('queue.end')
-                    break
                 else:
-                    event('queue.auto_next',index=index,next=nxt)
+                    # Complete the HTTP body. Kodi may immediately re-enter main.py.
+                    # Never synchronously ask Kodi to resolve its own next item.
+                    event('queue.eof',index=index,next=nxt)
                     switching=True
-                    deadline=now+8
-                    watch.mark('player.playnext')
-                    player.playnext()
+                    deadline=now+(10 if nxt is not None else 1)
+                    if nxt is not None and nxt>=0 and actual==uris[nxt] and boundary is not None:
+                        stream.finish(stream.paths[nxt],boundary)
+                    else:
+                        if actual!=uris[index]:
+                            link.command('pause')
+                        boundary=None
+                        stream.finish()
                 continue
             if not playing or not stream.signal:
                 continue
@@ -252,8 +275,10 @@ def play_page(request, window, monitor, notify):
             if queued is None and nxt is not None and nxt>=0 and not one and uris[nxt]!=uris[index]:
                 queued=nxt
                 link.command('add_to_queue',uri=uris[nxt])
+                link.command('get_queue',limit=1)
                 event('queue.lookahead',index=index,next=nxt)
     finally:
+        window.clearProperty(PROP+'.routes')
         event('queue.closing',index=current)
         try:
             watch.mark('bridge.close')

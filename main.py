@@ -206,6 +206,11 @@ def resolve():
             pass
     if time.time()-float(window.getProperty(PROP+'.alive') or 0)>6:
         raise Problem('The playback service is offline. Restart Kodi.')
+    from shared import session_url, audio_item
+    path=session_url(window,rows,index)
+    if path:
+        event('resolve.reuse',index=index)
+        return audio_item(path,rows[index])
     token=secrets.token_hex(12)
     reply=PROP+'.response.'+token
     event('resolve.request',index=index,size=len(rows),request=token[:6])
@@ -218,7 +223,6 @@ def resolve():
             window.clearProperty(reply)
             if not path.startswith('http://127.0.0.1:'):
                 raise Problem(path)
-            from shared import audio_item
             return audio_item(path,rows[index])
         if monitor.waitForAbort(.05):
             return None

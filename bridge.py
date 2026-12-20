@@ -38,6 +38,7 @@ class Stream(BaseHTTPRequestHandler):
         s=self.server
         path=self.path
         sock=self.connection
+        sent=0
         try:
             if not self.do_HEAD():
                 return
@@ -48,8 +49,13 @@ class Stream(BaseHTTPRequestHandler):
             while path!=s.active:
                 if not s.listening(path,sock) or time.monotonic()>limit:
                     return
-                self.wfile.write(bytes(BLOCK))
-                s.done.wait(.05)
+                with s.cv:
+                    if s.handoff and s.handoff[0]==path:
+                        s.activate(path,s.handoff[1])
+                        break
+                    s.cv.wait(.05)
+                if path!=s.active and time.monotonic()-started>.1:
+                    self.wfile.write(bytes(BLOCK))
             with s.cv:
                 if path!=s.active or not s.listening(path,sock):
                     return
@@ -70,10 +76,13 @@ class Stream(BaseHTTPRequestHandler):
                     s.signal=True
                     event('capture.signal',index=s.paths.index(path))
                 self.wfile.write(data)
+                sent+=len(data)
+                if sent==len(data) or sent//192000!=(sent-len(data))//192000 and sent<=960000:
+                    event('http.progress',index=s.paths.index(path),pcm_bytes=sent,elapsed_ms=elapsed(started))
         except OSError as exc:
             failed('http.disconnect',exc)
         finally:
-            event('http.end',elapsed_ms=elapsed(started))
+            event('http.end',pcm_bytes=sent,elapsed_ms=elapsed(started))
 
 class Bridge(ThreadingHTTPServer):
     daemon_threads=True
@@ -92,6 +101,8 @@ class Bridge(ThreadingHTTPServer):
         self.active=self.ready=self.failure=None
         self.warning=None
         self.boundary=None
+        self.ended=None
+        self.handoff=None
         self.cursor=None
         self.paused=False
         self.paths=['/'+secrets.token_urlsafe(24)+'.wav' for _ in range(count)]
@@ -159,13 +170,22 @@ class Bridge(ThreadingHTTPServer):
             self.cv.notify_all()
         event('http.attach',index=self.paths.index(path),clients=count,reader=id(sock)%100000)
 
+    def finish(self,path=None,cursor=None):
+        with self.cv:
+            self.ended=self.active
+            self.handoff=(path,cursor) if path else None
+            self.cv.notify_all()
+
     def activate(self,path,cursor=None):
         with self.cv:
             if self.active==path:
                 return
-            old=self.readers.pop(self.active,())
+            # Let readers of a finished response drain to EOF normally.
+            old=() if self.ended==self.active else self.readers.pop(self.active,())
+            self.handoff=None
             self.primary.pop(self.active,None)
             self.active=path
+            self.ended=None
             self.ready=None
             self.cursor=cursor
             self.boundary=None
@@ -195,9 +215,11 @@ class Bridge(ThreadingHTTPServer):
 
     def next_block(self,path,sock,last):
         with self.cv:
-            self.cv.wait_for(lambda:self.done.is_set() or self.sequence>last
+            self.cv.wait_for(lambda:self.done.is_set() or self.ended==path or self.sequence>last
                              or sock not in self.readers.get(path,()) or self.active!=path,.2)
             if self.done.is_set() or sock not in self.readers.get(path,()) or self.active!=path:
+                return None
+            if self.ended==path:
                 return None
             if self.sequence<=last:
                 return last,None

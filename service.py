@@ -37,6 +37,7 @@ if sys.platform=='win32':
     mon=Observer()
     win.clearProperty(PROP)
     win.clearProperty(PROP+'.busy')
+    win.clearProperty(PROP+'.routes')
     try:
         while not mon.waitForAbort(.15):
             win.setProperty(PROP+'.alive',str(time.time()))
