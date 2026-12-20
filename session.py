@@ -60,6 +60,7 @@ class Session:
         self.done=threading.Event()
         self.closing=threading.Event()
         self.flushed=threading.Event()
+        self.play_sent=False
         self.worker=threading.Thread(target=self.run,daemon=True)
         self.worker.start()
 
@@ -68,7 +69,7 @@ class Session:
         self.outbox.put(dict(type='command',command=name,**kw))
 
     def close(self):
-        if getattr(self.proc,'reused',False) and self.worker.is_alive():
+        if getattr(self.proc,'reused',False) and self.worker.is_alive() and self.play_sent:
             self.closing.set()
             self.command('pause')
             self.flushed.wait(.25)
@@ -118,6 +119,9 @@ class Session:
                 marker=self.stream.sequence
                 send(sock,json.dumps(cmd).encode())
                 event('soloist.sent',cmd=cmd['command'],block=marker)
+                if cmd['command']=='play' and 'uri' in cmd:
+                    self.play_sent=True
+                    self.inbox.put((dict(type='start_sent',uri=cmd['uri']),marker))
                 if cmd['command']=='play' and 'uri' not in cmd:
                     self.inbox.put((dict(type='resume_sent',timestamp_ms=stamp),marker))
                 if cmd['command']=='pause' and self.closing.is_set():

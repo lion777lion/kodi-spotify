@@ -59,23 +59,20 @@ class Stream(BaseHTTPRequestHandler):
             encode=live_packets if s.short else bytes
             self.write_audio(s.header)
             event('http.header',index=s.paths.index(path),format=s.format,elapsed_ms=elapsed(started))
-            limit=started+12
+            limit=started+30
             while path!=s.active:
                 if not s.listening(path,sock) or time.monotonic()>limit:
                     return
+                if select.select([sock],[],[],0)[0] and not sock.recv(1,socket.MSG_PEEK):
+                    return
                 with s.cv:
-                    if s.handoff and s.handoff[0]==path:
-                        s.activate(path,s.handoff[1])
-                        break
-                    s.cv.wait(.05)
-                if path!=s.active and time.monotonic()-started>.1:
-                    self.write_audio(encode(bytes(BLOCK)))
+                    s.cv.wait(.1)
             with s.cv:
                 if path!=s.active or not s.listening(path,sock):
                     return
-                last=s.cursor if s.ready!=path and s.cursor is not None else s.sequence
+                last=s.sequence
                 # FFmpeg may close the first HTTP GET after probing, then reopen it.
-                # Preserve the opening samples, including an automatic handoff.
+                # Preserve the opening samples.
                 if s.short:
                     if s.open_cursor is None:
                         s.open_cursor=last
@@ -83,11 +80,14 @@ class Stream(BaseHTTPRequestHandler):
                     elif not s.av_ready and started-s.open_time<3:
                         last=s.open_cursor
                 s.ready=path
-                s.cursor=None
             event('http.ready',index=s.paths.index(path),buffered=s.sequence-last)
             meter=Levels(s.paths.index(path))
             last_meter=None
             output_meter=None
+            with s.cv:
+                s.cv.wait_for(lambda: not s.paused or s.done.is_set() or s.ended==path or
+                              s.active!=path or sock not in s.readers.get(path,()), 25)
+                last=max(last,s.floor)
             s.prime(path,sock,last)
             last_write=None
             pause_id=s.pause_id
@@ -100,6 +100,8 @@ class Stream(BaseHTTPRequestHandler):
                     return
                 seq,data=packet
                 if not data or s.paused:
+                    continue
+                if seq<=s.floor or path!=s.active:
                     continue
                 last=seq
                 if not s.signal and any(abs(x)>32 for x in memoryview(data).cast('h')):
@@ -154,10 +156,7 @@ class Bridge(ThreadingHTTPServer):
         self.sequence=0
         self.signal=False
         self.active=self.ready=self.failure=None
-        self.boundary=None
         self.ended=None
-        self.handoff=None
-        self.cursor=None
         self.paused=False
         self.floor=0
         self.meter=None
@@ -259,26 +258,23 @@ class Bridge(ThreadingHTTPServer):
             event('player.open_time',index=index,format=self.format,engine=self.engine,
                   http_to_av_ms=round((stamp-request)*1000))
 
-    def finish(self,path=None,cursor=None):
+    def finish(self):
         with self.cv:
             self.ended=self.active
-            self.handoff=(path,cursor) if path else None
             self.cv.notify_all()
 
-    def activate(self,path,cursor=None):
+    def activate(self,path,gated=False):
         with self.cv:
             if self.active==path:
                 return
             # Let readers of a finished response drain to EOF normally.
             old=() if self.ended==self.active else self.readers.pop(self.active,())
-            self.handoff=None
             self.primary.pop(self.active,None)
             self.active=path
             self.ended=None
             self.ready=None
-            self.cursor=cursor
-            self.boundary=None
-            self.signal=self.paused=False
+            self.signal=False
+            self.paused=gated
             self.open_cursor=None
             self.open_time=0
             self.av_ready=False
@@ -309,7 +305,7 @@ class Bridge(ThreadingHTTPServer):
                     if any(data):
                         break
                     marker=seq
-            self.floor=marker
+            self.floor=max(self.floor,marker)
             self.paused=False
             self.cv.notify_all()
 
@@ -368,14 +364,15 @@ class Bridge(ThreadingHTTPServer):
             last=max(last,self.floor)
             if self.paused or self.sequence<=last:
                 return last,None
-            if self.boundary is not None and last>=self.boundary:
-                self.cv.wait(.05)
-                return last,None
             seq,data=self.frames[max(0,last+1-self.frames[0][0])]
             return seq,data
 
     def close(self):
         start=time.monotonic()
+        # Prefer an HTTP terminator over resetting an in-flight response.
+        with self.cv:
+            if self.active and self.ended==self.active:
+                self.cv.wait_for(lambda: not self.readers.get(self.active), .2)
         event('bridge.close',clients=len(self.clients),readers=len(self.readers))
         self.done.set()
         with self.cv:

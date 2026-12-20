@@ -7,7 +7,7 @@ from urllib.parse import parse_qsl, urlencode
 import xbmc
 import xbmcgui as gui
 import xbmcplugin as plugin
-from shared import blocked,reset_failure,playback_failure,read,save,protect,launch,stop,error,track_id,wav_mode
+from shared import Soloist,blocked,reset_failure,playback_failure,read,save,protect,launch,stop,error,track_id
 from spotify_api import login,session,Problem
 from catalog import fetch
 from metadata import apply,details,names
@@ -29,7 +29,7 @@ home = [('liked','Liked Songs'),('playlists','Playlists'),('artists','Artists'),
         ('search','Search'),('settings','Settings')]
 controls = [('web','Sign in to Spotify Web API'),('setup','Configure Soloist'),
             ('pair','Pair with Spotify Connect'),('check','Check VB-CABLE'),
-            ('play','Play a track by link or URI'),('stop','Stop playback'),('format','WAV mode'),('logpath','Show log location')]
+            ('play','Play a track by link or URI'),('stop','Stop playback'),('options','Playback settings'),('logpath','Show log location')]
 
 def url(view,**kwargs):
     return base+'?'+urlencode(dict(view=view,**kwargs))
@@ -60,7 +60,7 @@ def directory():
         if blocked():
             plugin.addDirectoryItem(handle,url('reseterror'),item('Reset playback error','settings'),False)
         for v,label in controls:
-            li=item(label,'settings',wav_mode() if v=='format' else '')
+            li=item(label,'settings')
             if v=='play':
                 li.setProperty('IsPlayable','true')
             plugin.addDirectoryItem(handle,url(v),li,False)
@@ -121,13 +121,9 @@ def control():
         dialog.notification(title,'Playback enabled. Select a track.',time=3000)
         xbmc.executebuiltin('Container.Refresh')
         return
-    if action=='format':
-        choice=dialog.select('WAV mode for the next session',
-                             ['Short blocks', 'Standard'],
-                             preselect=int(wav_mode()=='Standard'))
-        if choice in (0,1):
-            save('wav036',(b'short',b'standard')[choice])
-            xbmc.executebuiltin('Container.Refresh')
+    if action=='options':
+        import xbmcaddon
+        xbmcaddon.Addon().openSettings()
         return
     if action=='logpath':
         from lionlog import PATH
@@ -176,9 +172,9 @@ def control():
             return
         progress=gui.DialogProgress()
         progress.create(title,'Select Lion Kodi in Spotify on the same local network.')
-        proc=None
+        owner=Soloist(launch,stop)
         try:
-            proc=launch()
+            proc=owner.open()
             monitor=xbmc.Monitor()
             for i in range(900):
                 if proc.poll() is not None:
@@ -188,8 +184,10 @@ def control():
                 progress.update(i//9)
             code=proc.poll()
         finally:
-            stop(proc)
-            progress.close()
+            try:
+                owner.close()
+            finally:
+                progress.close()
         dialog.ok(title,'Pairing complete.' if code==0 else ('Pairing timed out.' if code is None else error(code)))
 
 def report(message):

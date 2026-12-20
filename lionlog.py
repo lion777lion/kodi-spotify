@@ -8,7 +8,9 @@ import xbmc
 import xbmcaddon
 import xbmcvfs
 
-VERSION='0.3.8'
+from options import flag
+VERBOSE=flag('logging')
+VERSION='0.3.9'
 BASE=xbmcvfs.translatePath(xbmcaddon.Addon('plugin.audio.lionstream').getAddonInfo('profile'))
 PATH=os.path.join(BASE,'lionstream.log')
 RUN=secrets.token_hex(3)
@@ -29,6 +31,8 @@ def elapsed(start):
     return int(1000*(time.monotonic()-start))
 
 def event(name,**fields):
+    if not VERBOSE and not any(tag in name for tag in ("error","failure","abort","failed","timeout","stall")):
+        return
     try:
         # Only constants and numeric fields are supplied by callers.
         def clean(v):

@@ -1,4 +1,4 @@
-"""Only actual HTTP readers select audio. Page order is a prefetch hint."""
+"""Only actual HTTP readers select audio."""
 import xbmc
 from lionlog import event
 
@@ -30,7 +30,9 @@ class ManualSwitch:
         target, ticket, confirmed = selection
         self.pending = ticket is not None and ticket != self.handled and target != current
         self.target = target if self.pending else None
-        index, origin = playback_index(stream, self.target, current, switching)
+        # A speculative GET must not replace a live reader.
+        selected = None if prefetch and not switching else self.target
+        index, origin = playback_index(stream, selected, current, switching)
         if index is not None and index == target:
             self.handled = ticket
             self.pending = False
@@ -48,18 +50,6 @@ class ManualSwitch:
         if self.waiting:
             event('queue.reader_ready', index=index, wait_ms=round((now-self.closed_at)*1000))
             self.closed_at = None
-
-
-def window_slots(size,index,wrap):
-    def scan(step):
-        result=[]
-        for n in range(1,min(size,5)):
-            at=index+step*n
-            if not wrap and not 0<=at<size:
-                break
-            result.append(at%size)
-        return result
-    return scan(-1),scan(1)
 
 
 def playback_index(stream,selected,current,switching):

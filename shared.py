@@ -1,3 +1,4 @@
+from options import setting, cache_size
 from lionlog import event, failed
 import os
 import re
@@ -62,6 +63,25 @@ def playback_failure(msg):
         failed('playback.stop_error',exc)
     xbmcgui.Dialog().notification('Lion Stream',msg+' Settings > Reset playback error',time=6500)
 
+class Soloist:
+    """One owned process per pairing or playback session, never per track."""
+    def __init__(self, spawn, release):
+        self.spawn=spawn
+        self.release=release
+        self.proc=None
+
+    def open(self, daemon=False):
+        if self.proc is not None:
+            raise RuntimeError('Soloist session already open')
+        self.proc=self.spawn(daemon=daemon)
+        return self.proc
+
+    def close(self):
+        proc,self.proc=self.proc,None
+        if proc is not None:
+            self.release(proc)
+
+
 def launch(daemon=False):
     exe = read('exe').decode()
     if daemon:
@@ -71,16 +91,24 @@ def launch(daemon=False):
             return proc
     key = protect(read('key.bin'), True).decode()
     args = [exe, '-n', 'Lion Kodi', '-k', key, '-D', os.path.join(ROOT,'data'),
-            '-C', os.path.join(ROOT,'cache'), '-z', '512']
+            '-C', os.path.join(ROOT,'cache'), '-z', str(cache_size())]
+    endpoint=setting('endpoint').strip()
+    if daemon and endpoint:
+        args.extend(['--audio-device',endpoint])
     args += ['--verbose','--ws','127.0.0.1:0','--initial-volume','100'] if daemon else ['--pair']
     from diagnostics import diagnostics
-    event('soloist.launch',mode='session' if daemon else 'pair',cache_mb=512,
+    event('soloist.launch',mode='session' if daemon else 'pair',cache_mb=cache_size(),
           pid_file=os.path.isfile(os.path.join(ROOT,'data','soloist.pid')),
           port_file=os.path.isfile(os.path.join(ROOT,'data','ws.port')))
     proc=subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                             stderr=subprocess.STDOUT, creationflags=0x08000000)
     proc.drain=threading.Thread(target=diagnostics,args=(proc.stdout,key),daemon=True)
-    proc.drain.start()
+    try:
+        proc.drain.start()
+    except Exception:
+        del proc.drain
+        stop(proc)
+        raise
     event('soloist.started',pid=proc.pid)
     return proc
 
@@ -114,6 +142,9 @@ def error(code):
             'Soloist exited (code %s). See lionstream.log.' % code)
 
 def wav_mode():
+    mode=setting('wav')
+    if mode in ('1','2'):
+        return 'Standard' if mode=='2' else 'Short blocks'
     return 'Standard' if read('wav036')==b'standard' else 'Short blocks'
 
 def configure_audio(item):

@@ -59,78 +59,69 @@ class Resume:
             self.release('timeout', self.stream.sequence, now)
 
 
-def neighbors(items):
-    return [(entry.get('item') or {}).get('uri') for entry in items[:4]]
+
+def repeat_mode(link, one):
+    # The order matters for Soloist: disable the other mode first.
+    if one:
+        link.command('set_repeat_context',enabled=False)
+        link.command('set_repeat_track',enabled=True)
+    else:
+        link.command('set_repeat_track',enabled=False)
+        link.command('set_repeat_context',enabled=False)
 
 
-class Lookahead:
-    """Only append to a verified prefix. Kodi always decides which URI wins."""
-    def __init__(self, link):
-        self.link = link
-        self.reset()
+class SourceState:
+    """Open the PCM gate only for the requested item after play was dispatched."""
+    def __init__(self, uri):
+        self.uri=uri
+        self.dispatched=False
+        self.matched=False
+        self.playing=False
+        self.idle=None
+        self.ended=False
+        self.position=0
 
-    def reset(self):
-        self.previous, self.upcoming = [], []
-        self.target, self.appended = [], []
-        self.sources = []
-        self.reported = False
-        self.confirmed = False
-        self.wait_until = None
-        self.queued = None
-
-    def observe(self, msg):
-        self.previous = neighbors(msg.get('previous') or [])
-        entries = (msg.get('upcoming') or [])[:4]
-        self.upcoming = neighbors(entries)
-        self.sources = [entry.get('source','unknown') for entry in entries]
-        self.reported = True
-        self.confirmed = bool(self.target and self.upcoming and self.upcoming[0]==self.target[0])
-        event('queue.confirm', expected=self.confirmed, previous=len(self.previous),
-              upcoming=len(self.upcoming), first=self.sources[0] if self.sources else 'empty')
-
-    def skip(self, uri, previous, following):
-        if previous and self.previous[:1] == [uri]:
-            return 'skip_prev'
-        if following and self.confirmed and self.upcoming[:1] == [uri]:
-            return 'skip_next'
-
-    def plan(self, back, ahead, uris, now):
-        target = [uris[i] for i in ahead]
-        if self.wait_until is None:
-            self.wait_until = now + .15
-            self.link.command('get_queue', limit=4)
-        if self.target != target:
-            self.target = target
-            event('queue.window', previous=len(back), upcoming=len(ahead),
-                  history_matches=sum(a==uris[b] for a,b in zip(self.previous,back)))
-        self.confirmed = bool(target and self.upcoming[:1] == target[:1])
-        if not target:
-            self.queued = None
+    def observe(self, msg, marker, now, stream, paused, resume):
+        kind=msg.get('type')
+        if kind=='start_sent':
+            if msg.get('uri')==self.uri:
+                self.dispatched=True
             return
-        if not self.reported and now < self.wait_until:
+        if not self.dispatched or self.ended:
             return
-        self.queued = ahead[0] if self.confirmed else None
-        # A manually added item may take precedence over context/autoplay.
-        # Only extend a confirmed manual prefix, one request per observation.
-        prefix = 0
-        for uri, expected in zip(self.upcoming, target):
-            if uri != expected:
-                break
-            prefix += 1
-        if prefix == len(target):
-            return
-        if prefix < len(self.upcoming):
-            if any(source != 'queue' for source in self.sources[:prefix]):
+        item=msg.get('item') or {}
+        uri=item.get('uri')
+        if kind in ('track_changed','playback_state') and uri:
+            if uri!=self.uri:
+                if self.matched and self.playing and not paused:
+                    self.ended=True
+                    event('source.changed')
                 return
-            if any(source not in ('context','autoplay') for source in self.sources[prefix:]):
-                return
-        uri = target[prefix]
-        if uri in self.appended or uri in self.upcoming[:prefix]:
+            if not self.matched:
+                self.playing=False
+            self.matched=True
+        if not self.matched:
             return
-        if self.appended and self.appended[-1] not in self.upcoming[:prefix]:
-            return
-        self.appended.append(uri)
-        self.link.command('add_to_queue', uri=uri)
-        self.link.command('get_queue', limit=4)
-        event('queue.lookahead', next=ahead[prefix], depth=prefix+1,
-              displaced=self.sources[prefix] if prefix<len(self.sources) else 'empty')
+        if kind in ('playback_changed','playback_state'):
+            status=msg.get('status')
+            event('source.state',status=status)
+            if status=='playing':
+                self.playing=True
+                self.idle=None
+            elif status=='idle' and self.playing and not paused and self.idle is None:
+                self.idle=now
+        if kind=='position_sync':
+            pos=msg.get('position') or {}
+            self.position=pos.get('position_ms',0)
+            event('source.sync',speed=pos.get('speed'),position_ms=self.position,block=marker)
+            if pos.get('speed')==1:
+                self.playing=True
+                self.idle=None
+        if not paused and not resume.pending and self.playing and stream.paused:
+            stream.release(marker)
+            event('source.gate_open',block=marker)
+        if not uri or uri==self.uri:
+            resume.observe(msg,marker,now)
+
+    def complete(self,now):
+        return self.ended or (self.idle is not None and now-self.idle>.25)

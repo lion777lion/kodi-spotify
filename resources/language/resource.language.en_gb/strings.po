@@ -1,0 +1,40 @@
+msgid ""
+msgstr ""
+"Language: en_GB\n"
+"Content-Type: text/plain; charset=UTF-8\n"
+
+msgctxt "#32000"
+msgid "Playback"
+msgstr ""
+
+msgctxt "#32001"
+msgid "WAV mode"
+msgstr ""
+
+msgctxt "#32002"
+msgid "Use previous choice (default is short blocks)"
+msgstr ""
+
+msgctxt "#32003"
+msgid "Short blocks"
+msgstr ""
+
+msgctxt "#32004"
+msgid "Standard"
+msgstr ""
+
+msgctxt "#32005"
+msgid "End stream if Kodi stops responding (Windows)"
+msgstr ""
+
+msgctxt "#32006"
+msgid "Soloist cache size in MB (100–65536)"
+msgstr ""
+
+msgctxt "#32007"
+msgid "Soloist WASAPI output endpoint ID (optional)"
+msgstr ""
+
+msgctxt "#32008"
+msgid "Detailed logging (restart Kodi)"
+msgstr ""
