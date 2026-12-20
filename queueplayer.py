@@ -9,7 +9,7 @@ from session import Session
 from cable import device
 from playback_sync import Resume, Lookahead
 
-from play_order import following, window_slots, playback_index, extend_playlist
+from play_order import slot_at, following, window_slots, playback_index, extend_playlist
 
 def prepare_source(proc,stream,link,opened,watch,monitor,window,reply,abort):
     """Wait for auth and a live capture before exposing any playback URL."""
@@ -104,6 +104,7 @@ def play_page(request, window, monitor, notify=None):
         deadline=opened+25
         heartbeat=poll_at=0
         startup=True
+        last_av=monitor.av_started
         stream.activate(stream.paths[start])
         window.setProperty(PROP+'.routes',json.dumps([[r[0] for r in rows],stream.urls]))
         window.setProperty(reply+'.sent','1')
@@ -170,6 +171,9 @@ def play_page(request, window, monitor, notify=None):
             if not initialized and not startup:
                 initialized=True
                 extend_playlist(playlist,stream,index,rows,watch,audio_item)
+            if monitor.av_started>last_av:
+                last_av=monitor.av_started
+                stream.av_start(index,last_av)
             if index!=current:
                 adopt=switching and actual==uris[index] and boundary is not None
                 event('player.transition',previous=current,index=index,buffered=adopt,origin=origin)
@@ -302,6 +306,12 @@ def play_page(request, window, monitor, notify=None):
                 continue
             check=now+.75
             watch.mark('playlist.next')
+            # Kodi can move its cursor ahead of the actual HTTP handoff.
+            # Retain the last confirmed neighbors until that handoff.
+            pos=playlist.getposition()
+            if (boundary is None and idle is None and 0<=pos<playlist.size()
+                    and slot_at(playlist,stream.urls,rows,pos) not in (-1,index)):
+                continue
             nxt=following(playlist,stream.urls,index,rows)
             one=nxt==index
             if boundary is not None or (idle is not None and now-idle>.25):

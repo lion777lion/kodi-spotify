@@ -1,10 +1,12 @@
 """PCM diagnostics for 48 kHz stereo signed 16-bit streams."""
 import math
+import time
 from lionlog import event
 
 class Levels:
     """Meter the primary outgoing PCM stream. Samples pass through unchanged."""
     def __init__(self,index,resume=False):
+        self.started=time.monotonic()
         self.resume=resume
         self.index=index
         self.samples=self.power=self.peak=self.clipped=self.windows=0

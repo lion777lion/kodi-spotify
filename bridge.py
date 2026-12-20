@@ -7,7 +7,7 @@ import threading
 import time
 from http.server import BaseHTTPRequestHandler,ThreadingHTTPServer
 from cable import capture, BLOCK
-from cable import wav, caf
+from cable import wav, bxa
 from shared import container, mime
 from pcm_levels import Levels
 import select
@@ -45,8 +45,9 @@ class Stream(BaseHTTPRequestHandler):
             if not self.do_HEAD():
                 return
             sock.settimeout(1)
+            s.attach(path,sock,started)
             self.wfile.write(s.header)
-            s.attach(path,sock)
+            event('http.header',index=s.paths.index(path),format=s.format,elapsed_ms=elapsed(started))
             limit=started+12
             while path!=s.active:
                 if not s.listening(path,sock) or time.monotonic()>limit:
@@ -66,6 +67,7 @@ class Stream(BaseHTTPRequestHandler):
                 s.cursor=None
             event('http.ready',index=s.paths.index(path),buffered=s.sequence-last)
             meter=Levels(s.paths.index(path))
+            last_meter=None
             while not s.done.is_set():
                 packet=s.next_block(path,sock,last)
                 if packet is None:
@@ -80,6 +82,11 @@ class Stream(BaseHTTPRequestHandler):
                     event('capture.signal',index=s.paths.index(path))
                 self.wfile.write(data)
                 if s.primary.get(path) is sock:
+                    current_meter=s.meter
+                    if current_meter is not None and current_meter is not last_meter:
+                        last_meter=current_meter
+                        event('resume.output',block=last,index=s.paths.index(path),
+                              wait_ms=elapsed(last_meter.started))
                     meter.add(data,last)
                 sent+=len(data)
                 if sent==len(data) or sent//192000!=(sent-len(data))//192000 and sent<=960000:
@@ -112,7 +119,9 @@ class Bridge(ThreadingHTTPServer):
         self.floor=0
         self.meter=None
         self.format=container()
-        self.header=caf() if self.format=='caf' else wav()
+        self.header=bxa() if self.format=='bxa' else wav()
+        self.requests={}
+        self.trim_until=0
         self.paths=['/'+secrets.token_urlsafe(24)+'.'+self.format for _ in range(count)]
         super().__init__(('127.0.0.1',0),handler)
         self.urls=['http://127.0.0.1:%s%s'%(self.server_port,p) for p in self.paths]
@@ -173,18 +182,27 @@ class Bridge(ThreadingHTTPServer):
         with self.cv:
             return not self.done.is_set() and sock in self.readers.get(path,())
 
-    def attach(self,path,sock):
+    def attach(self,path,sock,started):
         # A second GET may be a short Kodi probe, not a change of position.
         # Each client consumes the same clocked PCM buffer with its own cursor.
         with self.cv:
             if self.done.is_set():
                 return
             group=self.readers.setdefault(path,set())
+            if not group:
+                self.requests[path]=started
             group.add(sock)
             self.primary.setdefault(path,sock)
             count=len(group)
             self.cv.notify_all()
         event('http.attach',index=self.paths.index(path),clients=count,reader=id(sock)%100000)
+
+    def av_start(self,index,stamp):
+        with self.cv:
+            request=self.requests.get(self.paths[index])
+        if request is not None and stamp>=request:
+            event('player.open_time',index=index,format=self.format,
+                  http_to_av_ms=round((stamp-request)*1000))
 
     def finish(self,path=None,cursor=None):
         with self.cv:
@@ -206,6 +224,7 @@ class Bridge(ThreadingHTTPServer):
             self.cursor=cursor
             self.boundary=None
             self.signal=self.paused=False
+            self.trim_until=0
             self.floor=0
             self.meter=None
             self.cv.notify_all()
@@ -215,11 +234,15 @@ class Bridge(ThreadingHTTPServer):
 
     def hold(self,index=None):
         with self.cv:
+            self.trim_until=0
             self.paused=True
             self.meter=Levels(index,True) if index is not None else None
 
-    def release(self,marker):
+    def release(self,marker,resumed=False):
         with self.cv:
+            # Discard at most three silent 50 ms blocks after Soloist resumes.
+            # Do not amplify, attenuate or trim initial playback or track changes.
+            self.trim_until=marker+3 if resumed and self.format=='bxa' else 0
             self.floor=marker
             self.paused=False
             self.cv.notify_all()
@@ -259,7 +282,13 @@ class Bridge(ThreadingHTTPServer):
             if self.boundary is not None and last>=self.boundary:
                 self.cv.wait(.05)
                 return last,None
-            return self.frames[max(0,last+1-self.frames[0][0])]
+            seq,data=self.frames[max(0,last+1-self.frames[0][0])]
+            if self.trim_until and seq>self.floor:
+                if seq<=self.trim_until and all(-1<=v<=1 for v in memoryview(data).cast('h')):
+                    self.floor=seq
+                    return seq,None
+                self.trim_until=0
+            return seq,data
 
     def close(self):
         start=time.monotonic()

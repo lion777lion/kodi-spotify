@@ -121,10 +121,10 @@ def control():
         return
     if action=='format':
         choice=dialog.select('Audio stream format for the next session',
-                             ['WAV (default)', 'CAF (experimental)'],
-                             preselect=int(container()=='caf'))
+                             ['BXA (experimental, default)', 'WAV'],
+                             preselect=int(container()=='wav'))
         if choice in (0,1):
-            save('format030',(b'wav',b'caf')[choice])
+            save('format033',(b'bxa',b'wav')[choice])
             xbmc.executebuiltin('Container.Refresh')
         return
     if action=='logpath':

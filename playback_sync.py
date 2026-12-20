@@ -43,7 +43,7 @@ class Resume:
 
     def release(self, reason, marker, now):
         self.pending = False
-        self.stream.release(marker)
+        self.stream.release(marker, resumed=reason!="timeout")
         event('resume.release', reason=reason, block=marker, wait_ms=int((now-self.start)*1000))
 
     def tick(self, now):
@@ -68,6 +68,7 @@ class Lookahead:
     def reset(self):
         self.previous, self.upcoming = [], []
         self.target, self.appended = [], []
+        self.sources = []
         self.reported = False
         self.confirmed = False
         self.wait_until = None
@@ -75,11 +76,13 @@ class Lookahead:
 
     def observe(self, msg):
         self.previous = neighbors(msg.get('previous') or [])
-        self.upcoming = neighbors(msg.get('upcoming') or [])
+        entries = (msg.get('upcoming') or [])[:4]
+        self.upcoming = neighbors(entries)
+        self.sources = [entry.get('source','unknown') for entry in entries]
         self.reported = True
         self.confirmed = bool(self.target and self.upcoming and self.upcoming[0]==self.target[0])
         event('queue.confirm', expected=self.confirmed, previous=len(self.previous),
-              upcoming=len(self.upcoming))
+              upcoming=len(self.upcoming), first=self.sources[0] if self.sources else 'empty')
 
     def skip(self, uri, previous, following):
         if previous and self.previous[:1] == [uri]:
@@ -102,16 +105,28 @@ class Lookahead:
             return
         if not self.reported and now < self.wait_until:
             return
-        if self.confirmed:
-            self.queued = ahead[0]
-        if self.upcoming != target[:len(self.upcoming)] or len(self.upcoming)>=len(target):
+        self.queued = ahead[0] if self.confirmed else None
+        # A manually added item may take precedence over context/autoplay.
+        # Only extend a confirmed manual prefix, one request per observation.
+        prefix = 0
+        for uri, expected in zip(self.upcoming, target):
+            if uri != expected:
+                break
+            prefix += 1
+        if prefix == len(target):
             return
-        uri = target[len(self.upcoming)]
-        if uri in self.appended or (self.appended and self.appended[-1] not in self.upcoming):
+        if prefix < len(self.upcoming):
+            if any(source != 'queue' for source in self.sources[:prefix]):
+                return
+            if any(source not in ('context','autoplay') for source in self.sources[prefix:]):
+                return
+        uri = target[prefix]
+        if uri in self.appended or uri in self.upcoming[:prefix]:
             return
-        self.appended = self.appended + [uri]
-        if not self.upcoming:
-            self.queued = ahead[0]
+        if self.appended and self.appended[-1] not in self.upcoming[:prefix]:
+            return
+        self.appended.append(uri)
         self.link.command('add_to_queue', uri=uri)
         self.link.command('get_queue', limit=4)
-        event('queue.lookahead', next=ahead[len(self.upcoming)], depth=len(self.upcoming)+1)
+        event('queue.lookahead', next=ahead[prefix], depth=prefix+1,
+              displaced=self.sources[prefix] if prefix<len(self.sources) else 'empty')

@@ -114,10 +114,10 @@ def error(code):
             'Soloist exited (code %s). See lionstream.log.' % code)
 
 def container():
-    return 'caf' if read('format030')==b'caf' else 'wav'
+    return 'wav' if read('format033')==b'wav' else 'bxa'
 
 def mime(path):
-    return 'audio/x-caf' if path.endswith('.caf') else 'audio/wav'
+    return 'audio/x-xbmc-pcm' if path.endswith('.bxa') else 'audio/wav'
 
 def audio_item(path,row):
     import xbmcgui
@@ -139,7 +139,7 @@ def session_url(window,rows,index):
         if ids!=[row[0] for row in rows] or len(ids)!=len(urls):
             return ''
         path=urls[index]
-        if re.fullmatch(r'http://127\.0\.0\.1:[0-9]+/[A-Za-z0-9_-]+\.(?:wav|caf)',path):
+        if re.fullmatch(r'http://127\.0\.0\.1:[0-9]+/[A-Za-z0-9_-]+\.(?:wav|bxa)',path):
             return path
     except (ValueError,TypeError,IndexError):
         pass

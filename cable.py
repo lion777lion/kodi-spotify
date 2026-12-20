@@ -29,10 +29,9 @@ def wav():
     return struct.pack('<4sI4s4sIHHIIHH4sI', b'RIFF',0xffffffff,b'WAVE',b'fmt ',16,
                        1,2,RATE,RATE*4,4,16,b'data',0xffffffff)
 
-def caf():
-    # Core Audio Format, unknown data length, little-endian 16-bit stereo LPCM.
-    return struct.pack('>4sHH4sqd4s5I4sqI',b'caff',1,0,b'desc',32,float(RATE),
-                       b'lpcm',2,4,1,2,16,b'data',-1,0)
+def bxa():
+    # Packed Demux_BXA_FmtHeader. Live source, so only EOF ends the stream.
+    return struct.pack('<4sIIIIQ', b'BXA ', 1, 2, RATE, 16, 0)
 
 def check(result):
     if result:
