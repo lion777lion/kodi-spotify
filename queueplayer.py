@@ -39,6 +39,23 @@ def following(playlist,urls,index,rows):
         pass
     return -1
 
+def playback_index(stream,url,current,switching):
+    ready,readers=stream.playback_snapshot()
+    reported=stream.urls.index(url) if url in stream.urls else None
+    # After EOF the HTTP handler can already be serving the handoff while
+    # Kodi still reports the old URI. Never switch back to a closed reader.
+    if ready is not None and (current is None or switching or ready!=current):
+        return ready,'bridge'
+    if reported in readers:
+        return reported,'player'
+    if ready is not None:
+        return ready,'bridge'
+    # A new reader waits for activation on non-buffered transitions.
+    # Only use it once the previous reader is gone.
+    if current is not None and len(readers)==1 and current not in readers:
+        return readers[0],'reader'
+    return None,'waiting'
+
 def play_page(request, window, monitor, notify):
     start, rows, token = json.loads(request)
     if not 0 <= start < len(rows) <= 50 or not all(t and track_id(t)==t for t,*_ in rows):
@@ -103,21 +120,19 @@ def play_page(request, window, monitor, notify):
                 url=player.getPlayingFile().split('|')[0] if player.isPlaying() else ''
             except RuntimeError:
                 url=''
-            if switching and now>deadline:
-                event('queue.eof_timeout')
-                break
-            if url not in stream.urls:
-                if current is not None and not switching:
-                    waiting=any(p!=stream.active for p in tuple(stream.readers))
-                    if url or now-last_seen>(8 if waiting else 1.5):
-                        event('player.left',other=bool(url))
-                        break
-                if now>deadline and (current is None or switching):
+            index,origin=playback_index(stream,url,current,switching)
+            if index is None or (switching and index==current):
+                if switching and now>deadline:
+                    event('queue.eof_timeout',index=current)
+                    break
+                if current is not None and not switching and now-last_seen>1.5:
+                    event('player.left',other=bool(url))
+                    break
+                if current is None and now>deadline:
                     event('queue.inactive')
                     break
                 continue
             last_seen=now
-            index=stream.urls.index(url)
             if not initialized:
                 initialized=True
                 watch.mark('playlist.inspect')
@@ -142,7 +157,7 @@ def play_page(request, window, monitor, notify):
                     event('playlist.preserved',size=size,position=pos)
             if index!=current:
                 adopt=switching and actual==uris[index] and boundary is not None
-                event('player.transition',previous=current,index=index,buffered=adopt)
+                event('player.transition',previous=current,index=index,buffered=adopt,origin=origin)
                 opened=now
                 if current is not None and not switching and started and not paused:
                     link.command('pause')
@@ -157,8 +172,6 @@ def play_page(request, window, monitor, notify):
                     actual=None
                 else:
                     link.command('get_state')
-            if switching:
-                continue
             if now>deadline and (not matched or not stream.signal) and not paused:
                 abort('Playback timed out. Check Soloist, pairing and CABLE Output.')
                 break
@@ -178,12 +191,12 @@ def play_page(request, window, monitor, notify):
                     event('soloist.auth',ready=authenticated)
                 elif kind in ('command_result','error'):
                     event('soloist.reply',kind=kind,cmd=msg.get('command'))
-                if kind=='queue_changed' and started and not switching:
+                if kind=='queue_changed' and started:
                     upcoming=msg.get('upcoming') or []
                     if upcoming and queued is not None:
                         first=(upcoming[0].get('item') or {}).get('uri')
                         event('queue.confirm',expected=first==uris[queued])
-                if not started or switching:
+                if not started:
                     continue
                 if kind in ('track_changed','playback_state'):
                     uri=(msg.get('item') or {}).get('uri')
@@ -204,7 +217,7 @@ def play_page(request, window, monitor, notify):
                         idle=None
                     elif status=='idle' and matched and playing and not paused:
                         idle=now
-            if switching or not authenticated:
+            if not authenticated:
                 continue
             if not started:
                 if stream.ready!=stream.active:

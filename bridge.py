@@ -153,6 +153,15 @@ class Bridge(ThreadingHTTPServer):
             self.cv.notify_all()
         super().close_request(sock)
 
+    def playback_snapshot(self):
+        # A predicted URL or a second GET is not proof of a playing stream.
+        with self.cv:
+            readers=tuple(i for i,p in enumerate(self.paths)
+                          if p!=self.ended and self.readers.get(p))
+            active=self.paths.index(self.active) if self.active in self.paths else None
+            ready=active if self.ready==self.active and active in readers else None
+            return ready,readers
+
     def listening(self,path,sock):
         with self.cv:
             return not self.done.is_set() and sock in self.readers.get(path,())

@@ -8,7 +8,7 @@ import xbmc
 import xbmcaddon
 import xbmcvfs
 
-VERSION='0.2.7'
+VERSION='0.2.8'
 BASE=xbmcvfs.translatePath(xbmcaddon.Addon('plugin.audio.lionstream').getAddonInfo('profile'))
 PATH=os.path.join(BASE,'lionstream.log')
 RUN=secrets.token_hex(3)
