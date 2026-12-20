@@ -155,11 +155,12 @@ def sign_in(client):
     progress=None
     def ready(path):
         nonlocal progress
-        dialog.textviewer('Spotify Web API | Windows sign-in',
+        dialog.textviewer('Spotify Web API | Linux sign-in',
             'Your request is ready in Downloads/LionStream.[CR][CR]'
-            '1. Copy Spotify-Authorize.ps1 and spotify-request.json into the same local folder on your PC.[CR][CR]'
-            '2. Open PowerShell in that folder and run[CR].\\Spotify-Authorize.ps1[CR][CR]'
-            '3. Approve access in the browser. Copy the new spotify-response.json back to Downloads/LionStream on the Pi.[CR][CR]'
+            '1. Copy Spotify-Authorize.sh and spotify-request.json into one local folder on a Linux PC with Bash, Python 3 and a browser.[CR][CR]'
+            '2. Open a terminal in that folder and run[CR]bash Spotify-Authorize.sh[CR][CR]'
+            '3. Approve access in the browser on that PC. If needed, open the URL printed in the terminal.[CR][CR]'
+            '4. Copy spotify-response.json back to Downloads/LionStream on the Pi.[CR][CR]'
             'Press Back to start checking for the response. Leave the progress window open.')
         progress=gui.DialogProgress()
         progress.create(title,'Verified: %s[CR]Waiting for spotify-response.json in Downloads/LionStream.' % path)
@@ -245,7 +246,7 @@ def authorize():
         choice=actions[selected][0]
     if choice=='config':
         dialog.textviewer('Authorization | Configure on your PC',
-            'Open Downloads/LionStream on the Pi via Samba. The template and PowerShell script are ready.[CR][CR]'
+            'Open Downloads/LionStream on the Pi via Samba. The template and Bash script are ready.[CR][CR]'
             '1. Open spotify-config.json in a text editor. Enter your Spotify app Client ID and personal Soloist API key between the empty quotes. Do not enter a client secret.[CR][CR]'
             '2. In your Spotify app dashboard, check the redirect URI[CR]http://127.0.0.1:43821/callback[CR][CR]'
             '3. Save the file in Downloads/LionStream. Press Back, then confirm to install Soloist and import the keys.')

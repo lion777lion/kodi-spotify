@@ -50,18 +50,18 @@ def prepare_files():
         if not config.exists():
             with config.open('xb') as f:
                 f.write((source / config.name).read_bytes())
-        script = AUTH_DIR / 'Spotify-Authorize.ps1'
+        script = AUTH_DIR / 'Spotify-Authorize.sh'
         content = (source / script.name).read_bytes()
         if script.is_symlink():
-            raise Problem('Expected a regular Spotify-Authorize.ps1 file.')
+            raise Problem('Expected a regular Spotify-Authorize.sh file.')
         if not script.exists() or script.read_bytes() != content:
             import tempfile
             with tempfile.NamedTemporaryFile(dir=AUTH_DIR,delete=False) as out:
                 out.write(content)
             temp = Path(out.name)
-            temp.chmod(0o644)
+            temp.chmod(0o755)
             temp.replace(script)
         if script.read_bytes()!=content:
-            raise Problem('Could not verify the PowerShell script.')
+            raise Problem('Could not verify the Bash script.')
     except OSError as exc:
         raise Problem('Cannot prepare Downloads/LionStream: %s' % exc.strerror) from None
