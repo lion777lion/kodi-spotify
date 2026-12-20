@@ -10,7 +10,7 @@ import xbmcgui
 import xbmcaddon
 from local_control import call,Unavailable
 from lion_stream_window import open_player
-from lionlog import failed
+from lionlog import event,failed
 
 
 class Bridge:
@@ -26,6 +26,27 @@ class Bridge:
 
     def snapshot(self):
         return self.state
+
+    def receive(self,action):
+        snap=call(action,ticket=self.ticket,revision=self.state.get('revision'))
+        if snap is None:
+            raise Unavailable('The playback session ended.')
+        if not snap:return None
+        if 'queue' not in snap:
+            snap['queue']=self.state['queue']
+            return snap
+        batch=snap['queue']
+        count=snap.pop('count')
+        while len(batch)<count:
+            more=call('slice',ticket=self.ticket,revision=snap['revision'],start=len(batch))
+            if not more:return None
+            batch.extend(more)
+        if not batch:
+            event('window.empty_source',revision=snap['revision'])
+            return None
+        snap['queue']=tuple(map(tuple,batch))
+        event('window.source',count=count,revision=snap['revision'])
+        return snap
 
     def subscribe(self,callback):
         self.callback=callback
@@ -52,20 +73,9 @@ class Bridge:
                 else:
                     if not call('command',ticket=self.ticket,cmd=cmd,key=key):
                         raise Unavailable('The playback session ended.')
-                snap=call('poll',ticket=self.ticket,revision=self.state.get('revision'))
-                if snap is None:
-                    raise Unavailable('The playback session ended.')
+                snap=self.receive('poll')
                 if not snap:continue
-                rows=self.state['queue']
-                if 'queue' in snap:
-                    batch=snap['queue']
-                    count=snap.pop('count')
-                    while len(batch)<count:
-                        more=call('slice',ticket=self.ticket,revision=snap['revision'],start=len(batch))
-                        if not more:break
-                        batch.extend(more)
-                    if len(batch)!=count:continue
-                    rows=tuple(map(tuple,batch))
+                rows=snap['queue']
                 with self.lock:
                     if not self.callback:return
                     snap['queue']=self.state['queue'] if rows==self.state['queue'] else rows
@@ -84,6 +94,9 @@ def run(ticket):
     bridge=Bridge(ticket)
     try:
         path=xbmcaddon.Addon('plugin.audio.lionstream').getAddonInfo('path')
+        initial=bridge.receive('prepare')
+        if not initial:raise Unavailable('No tracks in the source list.')
+        bridge.state=initial
         open_player(bridge,path)
     finally:
         bridge.done.set()

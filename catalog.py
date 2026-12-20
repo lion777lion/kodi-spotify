@@ -1,4 +1,5 @@
-from spotify_api import get, PAGE, Problem
+from spotify_api import get, PAGE, Problem, session
+from list_cache import cached
 from shared import track_id
 from metadata import details
 
@@ -6,6 +7,13 @@ def artists(t):
     return ', '.join(a.get('name','') for a in t.get('artists') or [] if a)
 
 def fetch(kind, key='', offset=0, cursor='', query='', album_info=None):
+    account=session()
+    scope=account.get('cache_scope','initial') if account else None
+    params=(key,offset,cursor,query,album_info)
+    return cached(scope,kind,params,lambda:_fetch(kind,*params))
+
+
+def _fetch(kind,key,offset,cursor,query,album_info):
     params = dict(limit=PAGE,offset=offset)
     scope = ''
     wrap = ''

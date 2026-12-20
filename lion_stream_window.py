@@ -1,6 +1,7 @@
 """Lion Stream window for Kodi 22. Import this module from the add-on."""
 import xbmc
 import xbmcgui
+from lionlog import event
 
 XML = "LionStream.xml"
 ACTIONS = {601: "previous", 602: "play_pause", 603: "stop", 604: "next",
@@ -17,6 +18,8 @@ def clock(ms):
 class LionStreamWindow(xbmcgui.WindowXML):
     def onInit(self):
         self.rows = None
+        self.check_list = True
+        self.rebound = False
         self.props = {}
         self.render(self.bridge.snapshot())
         if self.unsubscribe is None:
@@ -49,8 +52,16 @@ class LionStreamWindow(xbmcgui.WindowXML):
         self.props = props
         # The bridge must replace this immutable tuple only on queue changes.
         rows = state["queue"]
-        if rows is self.rows or rows == self.rows:
+        if not rows:
             return
+        if rows is self.rows or rows == self.rows:
+            if not self.check_list or not state.get("revision"):
+                return
+            self.check_list = False
+            if self.verify("update",len(rows),0) or self.rebound:
+                return
+            self.rebound = True
+            self.rows = None
         old = self.getCurrentListPosition() if self.rows else -1
         wanted = self.rows[old][0] if self.rows and 0 <= old < len(self.rows) else current
         items = []
@@ -63,17 +74,33 @@ class LionStreamWindow(xbmcgui.WindowXML):
             items.append(item)
             if key == wanted:
                 index = i
-        if append:
-            self.addItems(items)
-            self.rows = rows
-            return
-        self.clearList()
+        if not append:
+            self.clearList()
+        self.addItems(items)
         self.rows = rows
-        if items:
-            self.addItems(items)
+        if not self.verify("append" if append else "bind",len(rows),len(items)):
+            if self.getListSize()!=len(rows) and len(rows)<=100:
+                self.clearList()
+                for key,title,duration in rows:
+                    item=xbmcgui.ListItem(label=title,label2=clock(duration) if duration else "")
+                    item.setProperty("LS.Key",key)
+                    self.addItem(item)
+                self.verify("retry",len(rows),len(rows))
+        if not append:
             self.setCurrentListPosition(index)
-        else:
-            self.setFocusId(602)
+        elif old>=0 and self.getCurrentListPosition()!=old:
+            self.setCurrentListPosition(old)
+
+    def verify(self,stage,expected,created):
+        size=self.getListSize()
+        active=getattr(self,'getCurrentContainerId',lambda:None)()
+        visible=None
+        if stage=='update':
+            count=xbmc.getInfoLabel('Container(50).NumItems')
+            if count.isdigit():visible=int(count)
+        event('window.list',stage=stage,source=expected,created=created,
+              size=size,container=active,visible=visible)
+        return size==expected and visible!=0
 
     def onClick(self, controlId):
         if self.leaving:

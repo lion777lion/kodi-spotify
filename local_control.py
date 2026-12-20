@@ -9,7 +9,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from shared import read, save
 from lionlog import event, failed
 
-ENDPOINT = 'control042.json'
+ENDPOINT = 'control043.json'
 LOCAL = '127.0.0.1'
 
 
@@ -82,7 +82,7 @@ class Control:
                 if r:
                     r.closed=True
                 return True
-            if action in ('attach','poll','command','leave'):
+            if action in ('prepare','attach','poll','command','leave'):
                 if not r or r.ticket!=data.get('ticket') or r.closed:
                     return None
                 if action=='attach':
@@ -93,9 +93,15 @@ class Control:
                 if action=='leave':
                     r.closed=True
                     return True
-                if not r.claimed:return None
+                if action=='prepare':
+                    if r.claimed:return None
+                    from direct import Player
+                    preview=Player(r,None).snapshot()
+                    preview.update(status='buffering',revision=0)
+                    r.snapshot=preview
+                elif not r.claimed:return None
                 r.seen=time.monotonic()
-                if action=='poll':
+                if action in ('poll','prepare'):
                     snap=r.snapshot
                     if not snap:return {}
                     result=dict(snap)

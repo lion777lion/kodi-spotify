@@ -102,7 +102,7 @@ def request(req):
         failed('api.failure',exc)
         raise Problem('No response from Spotify. Check the network and Windows certificates.')
 
-def exchange(client, **fields):
+def exchange(client, cache_scope=None, **fields):
     event('oauth.exchange',grant=fields.get('grant_type'))
     req = Request(AUTH+'api/token',data=urlencode(dict(fields,client_id=client)).encode())
     try:
@@ -112,7 +112,7 @@ def exchange(client, **fields):
     refresh = result.get('refresh_token') or fields.get('refresh_token')
     if not refresh or not result.get('access_token') or 'user-library-read' not in result.get('scope',SCOPE).split():
         raise Problem(LOGIN)
-    data = dict(client=client,scope=result.get('scope', SCOPE),access=result['access_token'], refresh=refresh,
+    data = dict(cache_scope=cache_scope or secrets.token_hex(16),client=client,scope=result.get('scope', SCOPE),access=result['access_token'], refresh=refresh,
                 until=time.time()+int(result.get('expires_in',3600))-90)
     save('web.bin',protect(json.dumps(data).encode()))
     return data
@@ -133,7 +133,7 @@ def get(path, params, required=''):
     url = 'https://api.spotify.com/v1/'+path+'?'+urlencode(params)
     for attempt in range(2):
         if attempt or time.time() >= data['until']:
-            data = exchange(data['client'], grant_type='refresh_token',refresh_token=data['refresh'])
+            data = exchange(data['client'], cache_scope=data.get('cache_scope','initial'), grant_type='refresh_token',refresh_token=data['refresh'])
         try:
             return request(Request(url,headers={'Authorization':'Bearer '+data['access']}))
         except HTTPError as exc:
