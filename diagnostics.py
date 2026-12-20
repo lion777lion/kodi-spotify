@@ -27,7 +27,7 @@ sharing short signed single-track socket soloist space specified spotify stale s
 started starting startup status storage stored stream supported syntax system the this
 thread time timed timeout tls to token too try unable unauthorized unavailable
 unexpected unknown unrecognized unsupported update usage use used using valid value
-verbose version violation volume wasapi websocket while win32 windows with writable
+verbose version violation volume alsa pulse pulseaudio pipewire sink hdmi output websocket while linux with writable
 write ws
 """.split())
 FLAGS={'-i','-k','-n','-d','-w','-z','-c','-s','-p','-v'}

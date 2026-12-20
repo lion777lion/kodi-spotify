@@ -12,7 +12,7 @@ msgid "Soloist cache size in MB (100–65536)"
 msgstr ""
 
 msgctxt "#32007"
-msgid "Direct WASAPI endpoint ID (blank for Windows default)"
+msgid "HDMI card (vc4hdmi0 or vc4hdmi1)"
 msgstr ""
 
 msgctxt "#32008"

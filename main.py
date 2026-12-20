@@ -8,7 +8,7 @@ from urllib.parse import parse_qsl, urlencode
 import xbmc
 import xbmcgui as gui
 import xbmcplugin as plugin
-from shared import Soloist,read,save,protect,launch,stop,error,track_id
+from shared import Soloist,read,save,launch,stop,error,track_id
 from spotify_api import login,session,Problem
 from catalog import fetch
 from metadata import apply,details,names
@@ -29,7 +29,7 @@ home = [('liked','Liked Songs'),('playlists','Playlists'),('artists','Artists'),
         ('albums','Albums'),('recent','Recently Played'),
         ('search','Search'),('settings','Settings')]
 controls = [('web','Sign in to Spotify Web API'),('setup','Configure Soloist'),
-            ('pair','Pair with Spotify Connect'),
+            ('pair','Pair with Spotify Connect'),('update','Update Soloist'),
             ('play','Play a track by link or URI'),('stop','Stop playback'),('options','Playback settings'),('logpath','Show log location')]
 
 def url(view,**kwargs):
@@ -168,7 +168,7 @@ def control():
         if not client:
             return
         progress=gui.DialogProgress()
-        progress.create(title,'Approve read access in your browser on this PC. Use Alt+Tab to switch.')
+        progress.create(title,'Copy spotify-request.json from Downloads to the PC beside Spotify-Authorize.ps1. Run it there. Copy spotify-response.json back to Downloads. Keep this window open.')
         mon=xbmc.Monitor()
         def cancel(percent):
             progress.update(percent)
@@ -182,17 +182,23 @@ def control():
         return
     if cache('busy',False):
         raise Problem('Stop playback first.')
-    if action=='setup':
-        exe=dialog.browseSingle(1,'Select the official soloist.exe','files','.exe')
-        if not exe:
-            return
-        if os.path.basename(exe).lower()!='soloist.exe' or not os.path.isfile(exe):
-            raise Problem('Select a local soloist.exe file.')
-        key=dialog.input('Personal Soloist API key',type=gui.INPUT_ALPHANUM,option=gui.ALPHANUM_HIDE_INPUT).strip()
-        if key:
-            save('key.bin',protect(key.encode()))
-            save('exe',exe.encode())
-            dialog.ok(title,'Key saved for this Windows user. Pair with Spotify Connect next.')
+    if action in ('setup','update'):
+        from pi_runtime import install,configure,EXE
+        if action=='setup':
+            key=dialog.input('Personal Soloist API key',type=gui.INPUT_ALPHANUM,option=gui.ALPHANUM_HIDE_INPUT).strip()
+            if not key:return
+        progress=gui.DialogProgress()
+        try:
+            progress.create(title,'Checking Soloist ARM64 and libatomic...')
+            if action=='update' or not EXE.exists():
+                install(xbmc.Monitor())
+            if action=='setup':
+                configure(key)
+        except RuntimeError as exc:
+            raise Problem(str(exc))
+        finally:
+            progress.close()
+        dialog.ok(title,'Soloist updated.' if action=='update' else 'Key saved. Pair with Spotify Connect next.')
     elif action=='pair':
         check_setup()
         if not dialog.yesno(title,'Pair now? This replaces the existing Spotify Connect session.'):
@@ -221,7 +227,8 @@ def report(message):
     dialog.ok(title,message)
 
 def check_setup():
-    if not read('key.bin') or not os.path.isfile(read('exe').decode()):
+    from pi_runtime import BASE,EXE
+    if not (BASE/'configured').exists() or not EXE.is_file():
         raise Problem('Open Settings and configure Soloist first.')
 
 def resolve():
@@ -253,7 +260,11 @@ def resolve():
     if xbmc.getSkinDir()!='skin.lion.material' or not xbmcvfs.exists('special://skin/xml/LionStream.xml'):
         raise Problem('Install and activate Lion Material with the Lion Stream window.')
     if action!='return_player' and xbmc.Player().isPlaying():
-        raise Problem('Stop Kodi playback before starting Lion Stream.')
+        xbmc.Player().stop()
+        for _ in range(40):
+            if not xbmc.Player().isPlaying():break
+            xbmc.sleep(100)
+        else:raise Problem('Kodi is still playing. Stop it and try again.')
     path=xbmcvfs.translatePath(xbmcaddon.Addon('plugin.audio.lionstream').getAddonInfo('path'))
     script=os.path.join(path,'player_ui.py')
     if action=='return_player':
@@ -284,7 +295,7 @@ try:
         success=directory() is not False
     else:
         control()
-except (Problem,Unavailable) as exc:
+except (Problem,Unavailable,RuntimeError) as exc:
     failed('ui.problem',exc)
     report(str(exc))
 except Exception as exc:

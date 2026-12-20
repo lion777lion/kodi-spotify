@@ -9,7 +9,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from shared import read, save
 from lionlog import event, failed
 
-ENDPOINT = 'control046.json'
+ENDPOINT = 'control050.json'
 LOCAL = '127.0.0.1'
 
 

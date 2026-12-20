@@ -2,15 +2,14 @@ from lionlog import event, failed, elapsed
 import base64
 import hashlib
 import json
-import os
 import re
 import secrets
 import time
-from http.server import BaseHTTPRequestHandler, HTTPServer
-from urllib.parse import parse_qs, urlencode, urlsplit
+from pi_runtime import DOWNLOADS
+from urllib.parse import urlencode, urlsplit
 from urllib.request import Request, urlopen
 from urllib.error import HTTPError, URLError
-from shared import read, save, protect
+from shared import read, save
 
 CALLBACK = 'http://127.0.0.1:43821/callback'
 SCOPE = 'user-library-read playlist-read-private playlist-read-collaborative user-follow-read user-read-recently-played'
@@ -21,65 +20,38 @@ LOGIN = 'Open Settings and select Sign in to Spotify Web API.'
 class Problem(Exception):
     pass
 
-class Callback(BaseHTTPRequestHandler):
-    def log_message(self, *args):
-        pass
-
-    def do_GET(self):
-        target = urlsplit(self.path)
-        args = parse_qs(target.query)
-        if (self.headers.get('Host') != urlsplit(CALLBACK).netloc or
-                target.path != '/callback' or args.get('state') != [self.server.state]):
-            self.send_error(400)
-            return
-        self.server.result = args.get('code',[''])[0]
-        self.send_response(200)
-        self.send_header('Content-Type','text/plain; charset=utf-8')
-        self.send_header('Cache-Control','no-store')
-        self.send_header('Referrer-Policy','no-referrer')
-        self.end_headers()
-        self.wfile.write('Return to Kodi to check sign-in. You can close this tab.'.encode())
-
-class Receiver(HTTPServer):
-    allow_reuse_address = False
-    def get_request(self):
-        conn, addr = super().get_request()
-        conn.settimeout(2)
-        return conn, addr
-    def handle_error(self, *args):
-        pass
-
-def login(client, cancel, launch_browser=None):
+def login(client, cancel):
     if not re.fullmatch('[a-zA-Z0-9]{32}',client):
         raise Problem('Enter the 32-character Client ID of your Spotify app.')
     verifier = secrets.token_urlsafe(64)
     challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).decode().rstrip('=')
-    try:
-        listener = Receiver(('127.0.0.1',43821),Callback)
-    except OSError:
-        raise Problem('Cannot open local port 43821. Check if another app is using it.')
-    with listener as server:
-        server.timeout = .25
-        server.state = secrets.token_urlsafe(32)
-        server.result = None
-        url = AUTH+'authorize?'+urlencode(dict(client_id=client, response_type='code',
-              redirect_uri=CALLBACK, state=server.state, scope=SCOPE,
-              code_challenge_method='S256',code_challenge=challenge,show_dialog='true'))
-        (launch_browser or os.startfile)(url)
-        start = time.monotonic()
-        while server.result is None:
-            elapsed = time.monotonic()-start
-            if elapsed >= 180:
-                raise Problem('Sign-in timed out. Check the redirect URI in your Spotify dashboard.')
-            if cancel(int(elapsed/1.8)):
-                return False
-            server.handle_request()
-        if not server.result:
-            raise Problem('Library access was denied.')
-    event('oauth.callback.accepted')
-    exchange(client, grant_type='authorization_code',code=server.result,
-             code_verifier=verifier, redirect_uri=CALLBACK)
-    return True
+    state = secrets.token_urlsafe(32)
+    request_file = DOWNLOADS / 'spotify-request.json'
+    response = DOWNLOADS / 'spotify-response.json'
+    DOWNLOADS.mkdir(exist_ok=True)
+    obj = dict(client_id=client, state=state, code_challenge=challenge)
+    request_file.write_text(json.dumps(obj),encoding='utf-8')
+    start = time.monotonic()
+    import xbmc
+    while time.monotonic()-start < 900:
+        if cancel(int((time.monotonic()-start)/9)):
+            return False
+        xbmc.sleep(500)
+        try:
+            if not response.is_file() or response.stat().st_size>32768:
+                continue
+            data=json.loads(response.read_text(encoding='utf-8-sig'))
+        except (OSError,ValueError):
+            continue
+        if not isinstance(data,dict) or data.get('state') != state:
+            continue
+        code=data.get('code')
+        if not isinstance(code,str) or not code:
+            raise Problem('Invalid sign-in response. Start sign-in again.')
+        exchange(client,grant_type='authorization_code',code=code,
+                 code_verifier=verifier,redirect_uri=CALLBACK)
+        return True
+    raise Problem('Sign-in timed out. Create a fresh request and repeat.')
 
 def request(req):
     endpoint=re.sub(r'/[A-Za-z0-9]{22}(?=/|$)','/id',urlsplit(req.full_url).path)
@@ -100,7 +72,7 @@ def request(req):
         raise
     except (OSError,URLError,ValueError) as exc:
         failed('api.failure',exc)
-        raise Problem('No response from Spotify. Check the network and Windows certificates.')
+        raise Problem('No response from Spotify. Check the network and system clock.')
 
 def exchange(client, cache_scope=None, **fields):
     event('oauth.exchange',grant=fields.get('grant_type'))
@@ -114,14 +86,14 @@ def exchange(client, cache_scope=None, **fields):
         raise Problem(LOGIN)
     data = dict(cache_scope=cache_scope or secrets.token_hex(16),client=client,scope=result.get('scope', SCOPE),access=result['access_token'], refresh=refresh,
                 until=time.time()+int(result.get('expires_in',3600))-90)
-    save('web.bin',protect(json.dumps(data).encode()))
+    save('web.bin',json.dumps(data).encode())
     return data
 
 def session():
     raw = read('web.bin')
     if raw:
         try:
-            return json.loads(protect(raw,True))
+            return json.loads(raw)
         except (ValueError,RuntimeError):
             pass
     return {}

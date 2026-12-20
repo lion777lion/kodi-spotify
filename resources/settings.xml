@@ -2,7 +2,7 @@
 <settings>
   <category label="32000">
     <setting id="cache_mb" type="number" label="32006" default="512"/>
-    <setting id="direct_endpoint" type="text" label="32007" default=""/>
+    <setting id="hdmi_card" type="text" label="32007" default="vc4hdmi0"/>
     <setting id="logging" type="bool" label="32008" default="true"/>
   </category>
 </settings>
