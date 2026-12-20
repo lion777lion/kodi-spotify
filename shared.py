@@ -41,11 +41,13 @@ def protect(data, decrypt=False):
     finally:
         c.windll.kernel32.LocalFree(c.c_void_p(dst.data))
 
-def launch(track=None):
+def launch(track=None, control=False):
     exe = read('exe').decode()
     key = protect(read('key.bin'), True).decode()
     args = [exe, '-n', 'Lion Kodi', '-k', key, '-D', os.path.join(ROOT,'data'),
             '-C', os.path.join(ROOT,'cache'), '-z', '100']
+    if track and control:
+        args += ['--ws','127.0.0.1:0']
     args += ['--single-track', 'spotify:track:' + track] if track else ['--pair']
     return subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                             stderr=subprocess.DEVNULL, creationflags=0x08000000)
@@ -64,10 +66,23 @@ def audio_item(path,row):
     item=xbmcgui.ListItem(label=row[1],label2=row[2],path=path)
     item.setMimeType('audio/wav')
     item.setContentLookup(False)
-    item.setProperty('IsInternetStream','true')
+    if not duration(row):
+        item.setProperty('IsInternetStream','true')
     item.setProperty('IsPlayable','true')
-    tag=item.getMusicInfoTag()
-    tag.setTitle(row[1])
-    if row[2]:
-        tag.setArtist(row[2])
+    from metadata import apply
+    apply(item,row)
     return item
+
+def duration(row):
+    ms = row[3].get('duration',0) if len(row)>3 else 0
+    return ms if 0 < ms < 22000000 and read('live')!=b'1' else 0
+
+def control(command, *args):
+    try:
+        result=subprocess.run([read('exe').decode(),'ctl','-D',os.path.join(ROOT,'data'),
+                               command,*map(str,args)],stdin=subprocess.DEVNULL,
+                              stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,
+                              timeout=3,creationflags=0x08000000)
+        return result.returncode==0
+    except (OSError,subprocess.TimeoutExpired):
+        return False

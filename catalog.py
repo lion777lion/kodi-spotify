@@ -1,10 +1,11 @@
 from spotify_api import get, PAGE, Problem
 from shared import track_id
+from metadata import details
 
 def artists(t):
     return ', '.join(a.get('name','') for a in t.get('artists') or [] if a)
 
-def fetch(kind, key='', offset=0, cursor='', query='', category='track'):
+def fetch(kind, key='', offset=0, cursor='', query='', category='track', album_info=None):
     params = dict(limit=PAGE,offset=offset)
     scope = ''
     wrap = ''
@@ -32,10 +33,14 @@ def fetch(kind, key='', offset=0, cursor='', query='', category='track'):
         path = {'album':'albums/%s/tracks','artist':'artists/%s/albums',
                 'playlist':'playlists/%s/items'}[kind]%key
         if kind == 'artist':
+            params['limit']=10
             entity = 'album'
     else:
         raise Problem('Unknown directory.')
     result = get(path,params,scope)
+    parent = {}
+    if kind=='album':
+        parent = album_info or {}
     page = result.get(wrap) or {} if wrap else result
     entries = []
     for entry in page.get('items') or []:
@@ -58,9 +63,8 @@ def fetch(kind, key='', offset=0, cursor='', query='', category='track'):
             continue
         sub = {'artist':'','playlist':owner.get('display_name') or '',
                'album':artists(obj),'track':artists(obj)}[entity]
-        images = obj.get('images') or (obj.get('album') or {}).get('images') or [{}]
-        art = images[0].get('url','')
-        entries.append((entity,ident,obj.get('name') or ident,sub,art))
+        meta = details(obj,obj if entity=='album' else parent)
+        entries.append((entity,ident,obj.get('name') or ident,sub,meta))
     nxt = {}
     if page.get('next'):
         if kind in ('artists','recent'):

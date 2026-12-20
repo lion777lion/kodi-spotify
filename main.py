@@ -11,6 +11,7 @@ from shared import PROP,read,save,protect,launch,stop,error,track_id
 from spotify_api import login,session,Problem
 from lion_rows import add_rows
 from catalog import fetch
+from metadata import apply,details,names
 
 handle = int(sys.argv[1])
 base = 'plugin://plugin.audio.lionstream/'
@@ -31,7 +32,7 @@ home = [
     [('search','Search'),('settings','Settings')]]
 controls = [('web','Sign in to Spotify Web API'),('setup','Configure Soloist'),
             ('pair','Pair with Spotify Connect'),('check','Check VB-CABLE'),
-            ('play','Play a track by link or URI'),('stop','Stop playback')]
+            ('play','Play a track by link or URI'),('stop','Stop playback'),('seekmode','Seekable playback')]
 
 def url(view,**kwargs):
     return base+'?'+urlencode(dict(view=view,**kwargs))
@@ -55,7 +56,8 @@ def directory():
     plugin.addSortMethod(handle,plugin.SORT_METHOD_UNSORTED,'%L','%h')
     if action=='settings':
         for v,label in controls:
-            li=item(label,'settings')
+            state=('Off' if read('live')==b'1' else 'On') if v=='seekmode' else ''
+            li=item(label,'settings',state)
             if v=='play':
                 li.setProperty('IsPlayable','true')
             plugin.addDirectoryItem(handle,url(v),li,False)
@@ -71,7 +73,10 @@ def directory():
         args['query']=q
     if 'offset' in args:
         args['offset']=int(args['offset'])
+    if action=='album':
+        args['album_info']=json.loads(window.getProperty(PROP+'.album.'+args.get('key','')) or '{}')
     entries,nxt = fetch(action,**args)
+    args.pop('album_info',None)
     if action=='made':
         # Skip empty pages of user playlists, bounding requests in large libraries.
         for _ in range(4):
@@ -81,18 +86,20 @@ def directory():
             entries,nxt=fetch(action,**args)
     if entries:
         plugin.setContent(handle,{'track':'songs','album':'albums','artist':'artists'}.get(entries[0][0],'files'))
-    tracks = [(tid,name,sub) for kind,tid,name,sub,art in entries if kind=='track']
+    tracks = [(tid,name,sub,meta) for kind,tid,name,sub,meta in entries if kind=='track']
     if tracks:
         slot = (int(window.getProperty(PROP+'.slot') or 0)+1)%32
         window.setProperty(PROP+'.slot',str(slot))
         window.setProperty(PROP+'.page.'+str(slot),json.dumps(tracks))
-    for index,(kind,tid,name,sub,art) in enumerate(entries):
-        li = item(name,kind,sub,art)
+    for index,(kind,tid,name,sub,meta) in enumerate(entries):
+        li = item(name,kind,sub,meta['art'])
+        if kind=='album':
+            info=dict(name=name,release_date=str(meta['year'] or ''),artists=[dict(name=sub)],
+                      images=[dict(url=meta['art'])])
+            window.setProperty(PROP+'.album.'+tid,json.dumps(info))
+            apply(li,(tid,name,sub,meta))
         if kind=='track':
-            tag=li.getMusicInfoTag()
-            tag.setTitle(name)
-            if sub:
-                tag.setArtist(sub)
+            apply(li,tracks[index])
             li.setProperty('IsPlayable','true')
             link=url('start',slot=slot,index=index,key=tid)
         else:
@@ -104,6 +111,12 @@ def directory():
         dialog.ok(title,'No saved Spotify playlists found.' if action=='made' else 'No available items.')
 
 def control():
+    if action=='seekmode':
+        live = read('live')!=b'1'
+        save('live',b'1' if live else b'0')
+        dialog.ok(title,('Live stream' if live else 'Seekable playback')+' enabled for the next queue.')
+        xbmc.executebuiltin('Container.Refresh')
+        return
     if action=='stop':
         window.setProperty(PROP,'stop')
         return
@@ -185,6 +198,13 @@ def resolve():
             if not track_id(args['key']):
                 raise Problem('Reopen this list to refresh its contents.')
             index,rows=0,[[args['key'],'Lion Stream','Spotify']]
+    if len(rows[index])==3 and session():
+        from spotify_api import get
+        try:
+            t=get('tracks/'+rows[index][0],{})
+            rows[index]=[rows[index][0],t['name'],names(t),details(t)]
+        except (Problem,KeyError,ValueError):
+            pass
     if time.time()-float(window.getProperty(PROP+'.alive') or 0)>6:
         raise Problem('The playback service is offline. Restart Kodi.')
     token=secrets.token_hex(12)
